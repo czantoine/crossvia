@@ -31,6 +31,24 @@ function request(pathname, { method = 'GET', body } = {}) {
   })
 }
 
+function requestRaw(pathname, { method = 'GET', body, contentType = 'application/octet-stream' } = {}) {
+  return new Promise((resolve, reject) => {
+    const url = new URL(pathname, baseUrl)
+    const outgoing = httpRequest(url, { method, headers: { 'Content-Type': contentType } }, (response) => {
+      const chunks = []
+      response.on('data', (chunk) => chunks.push(chunk))
+      response.on('end', () => resolve({
+        status: response.statusCode,
+        headers: response.headers,
+        body: Buffer.concat(chunks),
+      }))
+    })
+    outgoing.on('error', reject)
+    if (body !== undefined) outgoing.write(body)
+    outgoing.end()
+  })
+}
+
 async function startServer() {
   dataDirectory = await mkdtemp(path.join(os.tmpdir(), 'crossvia-tests-'))
   server = spawn(process.execPath, ['server.js'], {
@@ -243,6 +261,59 @@ async function main() {
     const deleteResponse = await request(`/api/notes/${createResponse.body.id}`, { method: 'DELETE' })
     assert.equal(deleteResponse.status, 200)
     assert.equal((await request('/api/workspace')).body.notes.length, 0)
+  })
+
+  await runTest('uploads, serves, and removes note attachments', async () => {
+    const note = await request('/api/notes', {
+      method: 'POST',
+      body: { title: 'Attachment test', content: '' },
+    })
+    const imageBytes = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, 0, 1, 2, 3])
+    const upload = await requestRaw(`/api/notes/${note.body.id}/attachments?filename=photo.png`, {
+      method: 'POST',
+      body: imageBytes,
+      contentType: 'image/png',
+    })
+    assert.equal(upload.status, 201)
+    const attachment = JSON.parse(upload.body.toString('utf8'))
+    assert.equal(attachment.image, true)
+    assert.match(attachment.markdown, /^!\[photo\.png\]\(/)
+    assert.equal((await request('/api/workspace')).body.folders.includes('.attachments'), false)
+
+    const download = await requestRaw(attachment.url)
+    assert.equal(download.status, 200)
+    assert.equal(download.headers['content-type'], 'image/png')
+    assert.deepEqual(download.body, imageBytes)
+
+    const jsonBytes = Buffer.from('{"ok":true}')
+    const jsonUpload = await requestRaw(`/api/notes/${note.body.id}/attachments?filename=data.json`, {
+      method: 'POST',
+      body: jsonBytes,
+    })
+    assert.equal(jsonUpload.status, 201)
+    const jsonAttachment = JSON.parse(jsonUpload.body.toString('utf8'))
+    assert.equal(jsonAttachment.image, false)
+    assert.match(jsonAttachment.markdown, /^\[data\.json\]\(/)
+    const jsonDownload = await requestRaw(jsonAttachment.url)
+    assert.equal(jsonDownload.status, 200)
+    assert.equal(jsonDownload.headers['content-type'], 'application/octet-stream')
+    assert.equal(jsonDownload.headers['content-disposition'], 'attachment')
+    assert.deepEqual(jsonDownload.body, jsonBytes)
+
+    const arbitraryUpload = await requestRaw(`/api/notes/${note.body.id}/attachments?filename=payload.exe`, {
+      method: 'POST',
+      body: Buffer.from('download only'),
+    })
+    assert.equal(arbitraryUpload.status, 201)
+
+    const invalidName = await requestRaw(`/api/notes/${note.body.id}/attachments?filename=..`, {
+      method: 'POST',
+      body: Buffer.from('invalid'),
+    })
+    assert.equal(invalidName.status, 400)
+
+    await request(`/api/notes/${note.body.id}`, { method: 'DELETE' })
+    assert.equal((await requestRaw(attachment.url)).status, 404)
   })
 
   await runTest('rejects note paths that escape the notes directory', async () => {

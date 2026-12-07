@@ -69,6 +69,7 @@ type GraphCanvasProps = {
   onMoveNode: (id: string, point: Point) => void
   onResetPositions: () => void
   onCreateNote: () => void
+  compact?: boolean
 }
 
 type DragState = {
@@ -168,6 +169,7 @@ export default function GraphCanvas({
   onMoveNode,
   onResetPositions,
   onCreateNote,
+  compact = false,
 }: GraphCanvasProps) {
   const svgRef = useRef<SVGSVGElement>(null)
   const canvasRef = useRef<HTMLDivElement>(null)
@@ -226,7 +228,7 @@ export default function GraphCanvas({
     const updateScale = () => {
       const bounds = svg.getBoundingClientRect()
       if (!bounds.height) return
-      const nextScale = Math.max(1, (bounds.width / bounds.height) / (width / height))
+      const nextScale = clamp((bounds.width / bounds.height) / (width / height), 0.55, 3)
       setHorizontalScale((current) => Math.abs(current - nextScale) < 0.01 ? current : nextScale)
     }
     const observer = new ResizeObserver(updateScale)
@@ -412,6 +414,7 @@ export default function GraphCanvas({
   const visibleIds = new Set(visibleNodes.map((node) => node.id))
   const edges = allEdges.filter((edge) => !noteFolderRouteLinks.has(edge.id) && visibleIds.has(edge.source.id) && visibleIds.has(edge.target.id))
   const visibleFolderEdges = folderEdges.filter((edge) => visibleIds.has(edge.source.id) && visibleIds.has(edge.target.id))
+  const animateLinkPulses = visibleNodes.length <= 160 && edges.length + visibleFolderEdges.length <= 240
   const visibleFolderReferenceLinks = Array.from(folderReferenceLinks.values())
     .filter(({ source, target }) => visibleIds.has(source.id) && visibleIds.has(target.id))
   const visibleNoteFolderRouteLinks = Array.from(noteFolderRouteLinks.values())
@@ -547,12 +550,16 @@ export default function GraphCanvas({
       ...Array.from(folderReferenceLinks.values(), ({ source, target }) => ({ id: `reference:${source.id}->${target.id}`, source, target })),
     ]
     const activeEdges = forceEdges.filter((edge) => points.has(edge.source.id) && points.has(edge.target.id))
-    const crossingEdges = activeEdges.length > 180
+    const crossingEdges = animatedNodes.length > 140
+      ? []
+      : activeEdges.length > 180
       ? activeEdges.filter((_edge, index) => index % Math.ceil(activeEdges.length / 180) === 0).slice(0, 180)
       : activeEdges
+    const layoutIterations = animatedNodes.length > 200 ? 48 : animatedNodes.length > 100 ? 88 : 160
+    const relaxationIterations = animatedNodes.length > 200 ? 6 : animatedNodes.length > 100 ? 14 : 24
     const animatedNodesById = new Map(animatedNodes.map((node) => [node.id, node]))
     const structuralEdgeIds = new Set(folderEdges.map((edge) => edge.id))
-    for (let iteration = 0; iteration < 160; iteration += 1) {
+    for (let iteration = 0; iteration < layoutIterations; iteration += 1) {
       const forcesById = new Map(animatedNodes.map((node) => [node.id, { x: (width / 2 - (points.get(node.id)?.x ?? width / 2)) * forces.center * 0.0007, y: (height / 2 - (points.get(node.id)?.y ?? height / 2)) * forces.center * 0.0007 }]))
       for (let left = 0; left < animatedNodes.length; left += 1) {
         for (let right = left + 1; right < animatedNodes.length; right += 1) {
@@ -649,7 +656,7 @@ export default function GraphCanvas({
         point.y = clamp(point.y + velocity.y, 35, height - 50)
       }
     }
-    for (let iteration = 0; iteration < 24; iteration += 1) {
+    for (let iteration = 0; iteration < relaxationIterations; iteration += 1) {
       for (let left = 0; left < animatedNodes.length; left += 1) {
         for (let right = left + 1; right < animatedNodes.length; right += 1) {
           const first = animatedNodes[left]
@@ -859,8 +866,8 @@ export default function GraphCanvas({
   }
 
   return (
-    <section className="graph-page page-enter">
-      <div className="page-heading-row">
+    <section className={`graph-page${compact ? ' graph-page-compact' : ''} page-enter`}>
+      {!compact && <div className="page-heading-row">
         <div>
           <p className="eyebrow">{labels.graphEyebrow}</p>
           <h1>{labels.graph}</h1>
@@ -871,7 +878,7 @@ export default function GraphCanvas({
         <button className="secondary-button" onClick={onCreateNote}>
           <Plus size={16} /> {labels.newNote}
         </button>
-      </div>
+      </div>}
       <div className={`graph-workspace ${showFilterPanel ? '' : 'graph-workspace-wide'}`}>
         {showFilterPanel && (
           <aside className="graph-filter-panel">
@@ -1001,9 +1008,9 @@ export default function GraphCanvas({
               return (
                 <g key={edge.id} className="graph-link">
                   <line x1={lineStart.x} y1={lineStart.y} x2={arrowTip.x} y2={arrowTip.y} stroke={`url(#graph-link-${index})`} markerStart={showArrows && edge.bidirectional ? 'url(#graph-arrowhead)' : undefined} markerEnd={showArrows ? 'url(#graph-arrowhead)' : undefined} style={{ strokeWidth: linkWidth }} />
-                  <circle className="graph-pulse" r="3.5" fill={edge.source.color}>
+                  {animateLinkPulses && <circle className="graph-pulse" r="3.5" fill={edge.source.color}>
                     <animateMotion path={path} dur={`${2.5 + (index % 3) * 0.45}s`} begin={`${(index % 5) * 0.35}s`} repeatCount="indefinite" />
-                  </circle>
+                  </circle>}
                 </g>
               )
             })}
@@ -1033,9 +1040,9 @@ export default function GraphCanvas({
               return (
                 <g key={edge.id}>
                   <line className={`graph-folder-link ${linkedFolderEdgeIds.has(edge.id) ? 'graph-folder-link-active' : ''}`} x1={lineStart.x} y1={lineStart.y} x2={arrowTip.x} y2={arrowTip.y} markerEnd={showArrows ? 'url(#graph-arrowhead)' : undefined} />
-                  <circle className="graph-pulse graph-folder-pulse" r="3" fill={edgeStart.color}>
+                  {animateLinkPulses && <circle className="graph-pulse graph-folder-pulse" r="3" fill={edgeStart.color}>
                     <animateMotion path={path} dur={`${2.5 + (index % 3) * 0.45}s`} begin={`${(index % 5) * 0.35}s`} repeatCount="indefinite" />
-                  </circle>
+                  </circle>}
                 </g>
               )
             })}

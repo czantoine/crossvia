@@ -10,6 +10,8 @@ import {
 } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
+import rehypeRaw from "rehype-raw";
+import rehypeSanitize, { defaultSchema } from "rehype-sanitize";
 import {
   ArrowDownRight,
   ArrowUpRight,
@@ -20,6 +22,7 @@ import {
   ChevronRight,
   CircleHelp,
   Download,
+  Eye,
   FilePlus2,
   FileText,
   Folder,
@@ -44,6 +47,49 @@ import {
   X,
 } from "lucide-react";
 import "./App.css";
+
+const markdownSanitizeSchema = {
+  ...defaultSchema,
+  tagNames: [...new Set([
+    ...(defaultSchema.tagNames ?? []),
+    "abbr",
+    "article",
+    "address",
+    "aside",
+    "b",
+    "bdi",
+    "bdo",
+    "center",
+    "cite",
+    "data",
+    "details",
+    "dfn",
+    "figcaption",
+    "figure",
+    "footer",
+    "header",
+    "hgroup",
+    "i",
+    "ins",
+    "kbd",
+    "main",
+    "mark",
+    "nav",
+    "q",
+    "rp",
+    "rt",
+    "ruby",
+    "s",
+    "samp",
+    "section",
+    "small",
+    "summary",
+    "time",
+    "u",
+    "var",
+    "wbr",
+  ])],
+};
 
 type Locale = "en" | "fr";
 type View = "notes" | "projects" | "graph" | "statistics" | "budget";
@@ -299,8 +345,10 @@ const words = {
     unlinkNote: "Unlink note",
     hideMenu: "Close navigation",
     showMenu: "Open navigation",
-    collapseNavigation: "Collapse workspace header",
-    expandNavigation: "Expand workspace header",
+    collapseNavigation: "Collapse sidebar",
+    expandNavigation: "Expand sidebar",
+    collapsePageNavigation: "Compact navigation to icons",
+    expandPageNavigation: "Show navigation labels",
     light: "Light mode",
     dark: "Dark mode",
     language: "Language",
@@ -439,7 +487,10 @@ const words = {
       renameNote: "Rename note",
     deleteFolder: "Delete empty folder",
     importMarkdown: "Import Markdown file",
-    downloadMarkdown: "Download Markdown file",
+    exportNote: "Export note",
+    exportMarkdown: "Markdown (.md)",
+    exportHtml: "HTML (.html)",
+    exportPdf: "PDF (print)",
     save: "Save",
     cancel: "Cancel",
     workspaceName: "Workspace name",
@@ -588,8 +639,10 @@ const words = {
     unlinkNote: "Délier la note",
     hideMenu: "Fermer la navigation",
     showMenu: "Ouvrir la navigation",
-    collapseNavigation: "Réduire l’en-tête",
-    expandNavigation: "Développer l’en-tête",
+    collapseNavigation: "Réduire le menu",
+    expandNavigation: "Développer le menu",
+    collapsePageNavigation: "Réduire aux icônes",
+    expandPageNavigation: "Afficher les libellés de navigation",
     light: "Mode clair",
     dark: "Mode sombre",
     language: "Langue",
@@ -728,7 +781,10 @@ const words = {
       renameNote: "Renommer la note",
     deleteFolder: "Supprimer le dossier vide",
     importMarkdown: "Importer un fichier Markdown",
-    downloadMarkdown: "Télécharger le fichier Markdown",
+    exportNote: "Exporter la note",
+    exportMarkdown: "Markdown (.md)",
+    exportHtml: "HTML (.html)",
+    exportPdf: "PDF (imprimer)",
     save: "Enregistrer",
     cancel: "Annuler",
     workspaceName: "Nom de l’espace",
@@ -1011,6 +1067,23 @@ function notePreviewMarkdown(noteId: string, content: string, notes: Note[], fol
   });
 }
 
+function markdownImageWidth(title?: string) {
+  const width = title?.match(/(?:^|\s)crossvia-width=(\d{1,3})%?(?=\s|$)/)?.[1];
+  return width ? Math.max(25, Math.min(100, Number(width))) : 100;
+}
+
+function resizeMarkdownImage(content: string, source: string, width: number) {
+  return content.replace(/!\[([^\]]*)\]\((<[^>]+>|[^\s)]+)(?:\s+"([^"]*)")?\)/g, (match, alt: string, destination: string, title?: string) => {
+    const normalizedSource = destination.startsWith("<") && destination.endsWith(">")
+      ? destination.slice(1, -1)
+      : destination;
+    if (normalizedSource !== source) return match;
+    const titleParts = (title ?? "").split(/\s+/).filter(Boolean).filter((part) => !/^crossvia-width=\d{1,3}%?$/.test(part));
+    titleParts.push(`crossvia-width=${width}`);
+    return `![${alt}](${destination} "${titleParts.join(" ")}")`;
+  });
+}
+
 function noteFinanceEntries(noteId: string, content: string): ParsedEntry[] {
   return content.split("\n").flatMap((line, index) => {
     const legacyMatch = line.match(/^\s*\/(expense|depense|dépense|revenue|revenu)\s+(.+?)\s*\|\s*([^|]+?)(?:\s*\|\s*([^|]+?))?\s*$/i);
@@ -1180,6 +1253,7 @@ function App() {
       return "notes";
     }
   });
+  const [markdownPaneView, setMarkdownPaneView] = useState<"preview" | "graph">("preview");
   const [selectedNoteId, setSelectedNoteId] = useState("welcome");
   const [selectedProjectId, setSelectedProjectId] = useState(() => {
     try {
@@ -1225,8 +1299,20 @@ function App() {
     const [editingNoteId, setEditingNoteId] = useState("");
     const [noteTitleDraft, setNoteTitleDraft] = useState("");
     const [dragOverFolder, setDragOverFolder] = useState<string | null>(null);
+  const [attachmentDropActive, setAttachmentDropActive] = useState(false);
+  const [attachmentMessage, setAttachmentMessage] = useState("");
+  const [selectedMarkdownImage, setSelectedMarkdownImage] = useState("");
   const [mobileOpen, setMobileOpen] = useState(false);
-    const [sidebarHeaderCollapsed, setSidebarHeaderCollapsed] = useState(false);
+    const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+    const [pageNavigationCompact, setPageNavigationCompact] = useState(true);
+    useEffect(() => {
+      const resetSidebarOnMobile = () => {
+        if (window.matchMedia("(max-width: 620px)").matches) setSidebarCollapsed(false);
+      };
+      resetSidebarOnMobile();
+      window.addEventListener("resize", resetSidebarOnMobile);
+      return () => window.removeEventListener("resize", resetSidebarOnMobile);
+    }, []);
   const [folderFormOpen, setFolderFormOpen] = useState(false);
   const [folderNameDraft, setFolderNameDraft] = useState("");
   const [folderParent, setFolderParent] = useState("");
@@ -1241,6 +1327,7 @@ function App() {
   const [collapsedFolders, setCollapsedFolders] = useState<string[]>([]);
   const importInput = useRef<HTMLInputElement>(null);
   const markdownInput = useRef<HTMLTextAreaElement>(null);
+  const markdownOutputPane = useRef<HTMLElement>(null);
   const [completion, setCompletion] = useState<CompletionState | null>(null);
   const [noteFinanceFormOpen, setNoteFinanceFormOpen] = useState(false);
   const [noteFinanceDraft, setNoteFinanceDraft] = useState(() => ({
@@ -2135,16 +2222,114 @@ function App() {
     }
   }
 
-  function downloadNote() {
-    if (selectedNote)
+  async function downloadNote(format: "markdown" | "html" | "pdf") {
+    if (!selectedNote) return;
+    if (format === "markdown") {
       window.location.assign(
         spaceApiUrl(`/api/notes/${encodeURIComponent(selectedNote.id)}/export`, selectedSpaceId),
       );
+      return;
+    }
+
+    const printWindow = format === "pdf" ? window.open("", "_blank") : null;
+    const { renderToStaticMarkup } = await import("react-dom/server");
+    const title = selectedNote.title.replace(/[&<>"']/g, (character) => ({
+      "&": "&amp;",
+      "<": "&lt;",
+      ">": "&gt;",
+      '"': "&quot;",
+      "'": "&#39;",
+    })[character] ?? character);
+    const body = renderToStaticMarkup(
+      <article className="export-document">
+        <h1>{selectedNote.title}</h1>
+        <ReactMarkdown remarkPlugins={[remarkGfm]}>{selectedNote.content}</ReactMarkdown>
+      </article>,
+    );
+    const html = `<!doctype html>
+<html lang="${locale === "fr" ? "fr" : "en"}">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><base href="${window.location.origin}/"><title>${title}</title>
+<style>body{max-width:780px;margin:48px auto;padding:0 24px;color:#242b28;font:16px/1.7 system-ui,sans-serif}h1,h2,h3{line-height:1.25}h1{font-size:2em}a{color:#286b58}img{max-width:100%;height:auto}pre{overflow:auto;padding:14px;background:#f2f4f2}blockquote{margin-left:0;padding-left:16px;border-left:3px solid #aeb8b1;color:#58635c}table{border-collapse:collapse}th,td{padding:7px 10px;border:1px solid #cbd2cd}@media print{body{max-width:none;margin:0;padding:0}}</style>
+</head><body>${body}${format === "pdf" ? "<script>window.addEventListener('load',()=>window.print())</script>" : ""}</body></html>`;
+    const safeFilename = selectedNote.title.replace(/[\\/:*?"<>|]/g, "-") || t.untitled;
+
+    if (format === "pdf") {
+      if (!printWindow) return;
+      printWindow.document.open();
+      printWindow.document.write(html);
+      printWindow.document.close();
+      return;
+    }
+
+    const url = URL.createObjectURL(new Blob([html], { type: "text/html;charset=utf-8" }));
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `${safeFilename}.html`;
+    link.click();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
 
   function updateNote(patch: Partial<Note>) {
     if (!selectedNote) return;
     updateNoteById(selectedNote.id, patch);
+  }
+
+  function resizeNoteImage(source: string, width: number) {
+    if (!selectedNote) return;
+    updateNote({ content: resizeMarkdownImage(selectedNote.content, source, width) });
+  }
+
+  async function uploadNoteAttachments(files: FileList | File[], noteId: string) {
+    const input = markdownInput.current;
+    let cursor = input?.selectionStart ?? selectedNote?.content.length ?? 0;
+    setAttachmentMessage("");
+    for (const file of Array.from(files)) {
+      try {
+        const attachment = await spaceApiRequest<{ markdown: string }>(
+          `/api/notes/${encodeURIComponent(noteId)}/attachments?filename=${encodeURIComponent(file.name)}`,
+          selectedSpaceId,
+          {
+            method: "POST",
+            headers: { "Content-Type": file.type || "application/octet-stream" },
+            body: file,
+          },
+        );
+        const currentContent = markdownInput.current?.value
+          ?? workspace.notes.find((note) => note.id === noteId)?.content
+          ?? "";
+        cursor = Math.min(cursor, currentContent.length);
+        const before = currentContent.slice(0, cursor);
+        const after = currentContent.slice(cursor);
+        const prefix = before && !before.endsWith("\n") ? "\n\n" : "";
+        const suffix = after && !after.startsWith("\n") ? "\n\n" : "";
+        const insertion = `${prefix}${attachment.markdown}${suffix}`;
+        const content = `${before}${insertion}${after}`;
+        cursor += insertion.length;
+        updateNoteById(noteId, { content });
+        setAttachmentMessage(locale === "fr" ? "Pièce jointe ajoutée." : "Attachment added.");
+      } catch (error) {
+        setAttachmentMessage(error instanceof Error ? error.message : (locale === "fr" ? "Échec de l’envoi." : "Upload failed."));
+      }
+    }
+    requestAnimationFrame(() => {
+      if (markdownInput.current) {
+        markdownInput.current.focus();
+        markdownInput.current.setSelectionRange(cursor, cursor);
+      }
+    });
+  }
+
+  function handleNoteDragOver(event: DragEvent<HTMLDivElement>) {
+    if (!selectedNote || !event.dataTransfer.types.includes("Files")) return;
+    event.preventDefault();
+    setAttachmentDropActive(true);
+  }
+
+  function handleAttachmentDrop(event: DragEvent<HTMLDivElement>) {
+    if (!selectedNote || !event.dataTransfer.files.length) return;
+    event.preventDefault();
+    setAttachmentDropActive(false);
+    void uploadNoteAttachments(event.dataTransfer.files, selectedNote.id);
   }
 
   function updateCompletion(value: string, cursor: number) {
@@ -2975,7 +3160,7 @@ function App() {
 
   return (
     <div className={`app-shell ${theme === "dark" ? "theme-dark" : ""}`}>
-      <aside className={`sidebar ${mobileOpen ? "sidebar-open" : ""} ${sidebarHeaderCollapsed ? "sidebar-header-collapsed" : ""}`}>
+      <aside className={`sidebar ${mobileOpen ? "sidebar-open" : ""} ${sidebarCollapsed ? "sidebar-collapsed" : ""}`}>
         <div className="brand-row">
           <div className="brand-mark" aria-hidden="true">
             <span />
@@ -2986,11 +3171,11 @@ function App() {
           <button
             type="button"
             className="icon-button sidebar-navigation-toggle"
-            title={sidebarHeaderCollapsed ? t.expandNavigation : t.collapseNavigation}
-            aria-label={sidebarHeaderCollapsed ? t.expandNavigation : t.collapseNavigation}
-            aria-expanded={!sidebarHeaderCollapsed}
+            title={sidebarCollapsed ? t.expandNavigation : t.collapseNavigation}
+            aria-label={sidebarCollapsed ? t.expandNavigation : t.collapseNavigation}
+            aria-pressed={sidebarCollapsed}
             aria-controls="main-nav"
-            onClick={() => setSidebarHeaderCollapsed((collapsed) => !collapsed)}
+            onClick={() => setSidebarCollapsed((collapsed) => !collapsed)}
           >
             <ChevronDown className="sidebar-navigation-toggle-icon" size={17} />
           </button>
@@ -3137,9 +3322,26 @@ function App() {
             </button>
           </form>
         )}
-        <nav className="main-nav" id="main-nav" aria-label={t.mainNavigation}>
+        <div className={`main-nav-section${pageNavigationCompact ? " main-nav-section-compact" : ""}`}>
+          <div className="main-nav-heading">
+            <span>{t.mainNavigation}</span>
+            <button
+              type="button"
+              className="icon-button main-nav-toggle"
+              title={pageNavigationCompact ? t.expandPageNavigation : t.collapsePageNavigation}
+              aria-label={pageNavigationCompact ? t.expandPageNavigation : t.collapsePageNavigation}
+              aria-pressed={pageNavigationCompact}
+              aria-controls="main-nav"
+              onClick={() => setPageNavigationCompact((compact) => !compact)}
+            >
+              <ChevronDown className={`main-nav-toggle-icon${pageNavigationCompact ? " is-collapsed" : ""}`} size={15} />
+            </button>
+          </div>
+          <nav className={`main-nav${pageNavigationCompact ? " main-nav-compact" : ""}`} id="main-nav" aria-label={t.mainNavigation}>
           <button
             className={`nav-item ${view === "notes" ? "nav-active" : ""}`}
+            title={t.notes}
+            aria-label={t.notes}
             onClick={() => {
               setView("notes");
               setMobileOpen(false);
@@ -3151,6 +3353,8 @@ function App() {
           </button>
           <button
             className={`nav-item ${view === "projects" ? "nav-active" : ""}`}
+            title={t.projects}
+            aria-label={t.projects}
             onClick={() => {
               setView("projects");
               setMobileOpen(false);
@@ -3162,6 +3366,8 @@ function App() {
           </button>
           <button
             className={`nav-item ${view === "graph" ? "nav-active" : ""}`}
+            title={t.graph}
+            aria-label={t.graph}
             onClick={() => {
               setView("graph");
               setMobileOpen(false);
@@ -3172,6 +3378,8 @@ function App() {
           </button>
           <button
             className={`nav-item ${view === "statistics" ? "nav-active" : ""}`}
+            title={t.statistics}
+            aria-label={t.statistics}
             onClick={() => {
               setView("statistics");
               setMobileOpen(false);
@@ -3182,6 +3390,8 @@ function App() {
           </button>
           <button
             className={`nav-item ${view === "budget" ? "nav-active" : ""}`}
+            title={t.budget}
+            aria-label={t.budget}
             onClick={() => {
               setView("budget");
               setMobileOpen(false);
@@ -3190,7 +3400,8 @@ function App() {
             <WalletCards size={17} />
             <span>{t.budget}</span>
           </button>
-        </nav>
+          </nav>
+        </div>
         <div className="sidebar-divider" />
         <div className="sidebar-section-heading">
           <div className="tree-heading-label">
@@ -3524,7 +3735,11 @@ function App() {
               </button>
             </div>
           </div>
-          {installedVersion && <div className="installed-version">Crossvia {installedVersion}</div>}
+          <div className="installed-version">
+            {installedVersion && <span>Crossvia {installedVersion}</span>}
+            <a href="https://github.com/czantoine/crossvia" target="_blank" rel="noreferrer">GitHub</a>
+            <a href="https://czantoine.github.io/crossvia/operations/" target="_blank" rel="noreferrer">Docs</a>
+          </div>
         </div>
       </aside>
       {mobileOpen && (
@@ -3667,14 +3882,22 @@ function App() {
                       <FolderKanban size={14} />
                       {t.toProject}
                     </button>
-                    <button
-                      className="icon-button"
-                      title={t.downloadMarkdown}
-                      aria-label={t.downloadMarkdown}
-                      onClick={downloadNote}
-                    >
-                      <Download size={15} />
-                    </button>
+                    <label className="export-format-control">
+                      <Download size={14} aria-hidden="true" />
+                      <select
+                        aria-label={t.exportNote}
+                        value=""
+                        onChange={(event) => {
+                          const format = event.target.value as "markdown" | "html" | "pdf";
+                          if (format) downloadNote(format);
+                        }}
+                      >
+                        <option value="">{t.exportNote}</option>
+                        <option value="markdown">{t.exportMarkdown}</option>
+                        <option value="html">{t.exportHtml}</option>
+                        <option value="pdf">{t.exportPdf}</option>
+                      </select>
+                    </label>
                     <button
                       className="icon-button delete-note"
                       title={t.remove}
@@ -3725,7 +3948,7 @@ function App() {
                       })}
                     </div>}
                   </div>
-                  <div className="markdown-workbench">
+                  <div className={`markdown-workbench${markdownPaneView === "graph" ? " markdown-workbench-graph" : ""}`}>
                     <section className="markdown-source-pane">
                       <div className="markdown-source-toolbar">
                         <label className="markdown-pane-label" htmlFor={`markdown-${selectedNote.id}`}>
@@ -3807,7 +4030,15 @@ function App() {
                           </div>
                         </form>
                       )}
-                      <div className="markdown-input-wrap">
+                      <div
+                        className={`markdown-input-wrap${attachmentDropActive ? " markdown-input-wrap-drop-active" : ""}`}
+                        onDragEnter={handleNoteDragOver}
+                        onDragOver={handleNoteDragOver}
+                        onDragLeave={(event) => {
+                          if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setAttachmentDropActive(false);
+                        }}
+                        onDrop={handleAttachmentDrop}
+                      >
                         <textarea
                           ref={markdownInput}
                           id={`markdown-${selectedNote.id}`}
@@ -3848,6 +4079,12 @@ function App() {
                           aria-label={t.contentPlaceholder}
                           spellCheck
                         />
+                        {attachmentDropActive && (
+                          <div className="markdown-drop-overlay" aria-hidden="true">
+                            <Upload size={19} />
+                            <span>{locale === "fr" ? "Déposez les images ou documents" : "Drop images or documents"}</span>
+                          </div>
+                        )}
                         {completion && completionItems.length > 0 && (
                           <div className={`markdown-completions${completion.kind === "finance" ? " markdown-completions-finance" : ""}`} id="markdown-completions" role="listbox" aria-label={completion.kind === "person" ? t.peopleSuggestions : completion.kind === "finance" ? t.financeCommands : t.noteSuggestions}>
                             <span className="markdown-completions-heading">{completion.kind === "person" ? t.peopleSuggestions : completion.kind === "finance" ? t.financeCommands : t.noteSuggestions}</span>
@@ -3870,12 +4107,24 @@ function App() {
                           </div>
                         )}
                       </div>
+                      {attachmentMessage && <p className="attachment-status" role="status">{attachmentMessage}</p>}
                     </section>
-                    <section className="markdown-output-pane" aria-live="polite">
-                      <span className="markdown-pane-label">{t.livePreview}</span>
-                      <div className="markdown-preview">
+                    <section ref={markdownOutputPane} className="markdown-output-pane" aria-live="polite">
+                      <div className="markdown-output-toolbar">
+                        <span className="markdown-pane-label">{markdownPaneView === "graph" ? t.graph : t.livePreview}</span>
+                        <div className="markdown-view-switch" role="group" aria-label={locale === "fr" ? "Affichage du panneau" : "Panel view"}>
+                          <button type="button" className={`markdown-view-option${markdownPaneView === "preview" ? " is-active" : ""}`} aria-pressed={markdownPaneView === "preview"} onClick={() => setMarkdownPaneView("preview")}>
+                            <Eye size={13} />{t.livePreview}
+                          </button>
+                          <button type="button" className={`markdown-view-option${markdownPaneView === "graph" ? " is-active" : ""}`} aria-pressed={markdownPaneView === "graph"} onClick={() => setMarkdownPaneView("graph")}>
+                            <Network size={13} />{t.graph}
+                          </button>
+                        </div>
+                      </div>
+                      {markdownPaneView === "preview" ? <div className="markdown-preview">
                         <ReactMarkdown
                           remarkPlugins={[remarkGfm]}
+                          rehypePlugins={[rehypeRaw, [rehypeSanitize, markdownSanitizeSchema]]}
                           components={{
                             a: ({ href, children }) =>
                               href?.startsWith("https://crossvia.local/note/") ? (
@@ -3924,11 +4173,67 @@ function App() {
                                   {children}
                                 </a>
                               ),
+                            img: ({ src, alt, title }) => {
+                              if (!src) return null;
+                              const imageKey = `${selectedNote.id}:${src}`;
+                              const isSelected = selectedMarkdownImage === imageKey;
+                              const width = markdownImageWidth(title);
+                              return (
+                                <span className={`markdown-image-attachment${isSelected ? " is-selected" : ""}`}>
+                                  <button
+                                    type="button"
+                                    className="markdown-image-select"
+                                    aria-label={locale === "fr" ? `Modifier la taille de l’image ${alt || ""}` : `Change image size ${alt || ""}`}
+                                    aria-pressed={isSelected}
+                                    onClick={() => setSelectedMarkdownImage(isSelected ? "" : imageKey)}
+                                  >
+                                    <img src={src} alt={alt || ""} loading="lazy" style={width === 100 ? undefined : { width: `${width}%` }} />
+                                  </button>
+                                  {isSelected && (
+                                    <span className="markdown-image-size-controls" role="group" aria-label={locale === "fr" ? "Taille de l’image" : "Image size"}>
+                                      <span>{locale === "fr" ? "Taille" : "Size"}</span>
+                                      {[25, 50, 75, 100].map((imageWidth) => (
+                                        <button
+                                          type="button"
+                                          key={imageWidth}
+                                          aria-pressed={width === imageWidth}
+                                          onClick={() => resizeNoteImage(src, imageWidth)}
+                                        >
+                                          {imageWidth}%
+                                        </button>
+                                      ))}
+                                    </span>
+                                  )}
+                                </span>
+                              );
+                            },
                           }}
                         >
                           {notePreviewMarkdown(selectedNote.id, selectedNote.content, workspace.notes, folderPaths, workspace.projects, locale, workspace.settings.currency)}
                         </ReactMarkdown>
-                      </div>
+                      </div> : <GraphCanvas
+                        compact
+                        nodes={graphNodes}
+                        selectedNoteId={selectedNote.id}
+                        labels={t}
+                        key={`${selectedSpaceId}-markdown-graph`}
+                        spaceId={selectedSpaceId}
+                        onSelectNote={setSelectedNoteId}
+                        onSelectTeamMember={(projectId) => {
+                          setSelectedProjectId(projectId);
+                          setView("projects");
+                        }}
+                        onMoveNode={(id, point) =>
+                          setWorkspace((current) => ({
+                            ...current,
+                            graphPositions: { ...current.graphPositions, [id]: point },
+                          }))
+                        }
+                        onResetPositions={() =>
+                          setWorkspace((current) => ({ ...current, graphPositions: {} }))
+                        }
+                        onCreateNote={() => void createNote()}
+                      />}
                       {noteInvestmentNeedsProject && <p className="finance-command-hint" role="status">{t.financeProjectHint}</p>}
                     </section>
                   </div>
@@ -4028,7 +4333,10 @@ function App() {
                 )}
                 <button
                   className="open-graph-link"
-                  onClick={() => setView("graph")}
+                  onClick={() => {
+                    setMarkdownPaneView("graph");
+                    requestAnimationFrame(() => markdownOutputPane.current?.scrollIntoView({ behavior: "smooth", block: "start" }));
+                  }}
                 >
                   <Network size={15} />
                   {t.graph}

@@ -17,6 +17,15 @@ const spacesFile = path.join(dataDir, 'spaces.json')
 const distDir = path.join(root, 'dist')
 const development = process.argv.includes('--dev')
 const maxBodyBytes = 2 * 1024 * 1024
+const maxAttachmentBytes = 20 * 1024 * 1024
+const inlineImageTypes = {
+  '.avif': 'image/avif',
+  '.gif': 'image/gif',
+  '.jpeg': 'image/jpeg',
+  '.jpg': 'image/jpeg',
+  '.png': 'image/png',
+  '.webp': 'image/webp',
+}
 const updateCacheTtlMs = 24 * 60 * 60 * 1000
 const workspaceStorage = new AsyncLocalStorage()
 let updateCache = { expiresAt: 0, latestVersion: null }
@@ -133,7 +142,7 @@ function sendJson(response, status, value) {
 }
 
 function activePaths() {
-  return workspaceStorage.getStore() ?? { notesDir: legacyNotesDir, configFile: legacyConfigFile }
+  return workspaceStorage.getStore() ?? { notesDir: legacyNotesDir, configFile: legacyConfigFile, spaceId: 'camping' }
 }
 
 function slugify(value) {
@@ -345,9 +354,9 @@ async function workspacePaths(spaceId) {
   if (!registry.spaces.some((space) => space.id === spaceId)) {
     throw Object.assign(new Error('Workspace not found.'), { status: 404 })
   }
-  if (spaceId === 'camping') return { notesDir: path.join(spacesDir, 'camping', 'notes'), configFile: legacyConfigFile }
+  if (spaceId === 'camping') return { notesDir: path.join(spacesDir, 'camping', 'notes'), configFile: legacyConfigFile, spaceId }
   const spaceRoot = path.join(spacesDir, spaceId)
-  return { notesDir: path.join(spaceRoot, 'notes'), configFile: path.join(spaceRoot, 'workspace.json') }
+  return { notesDir: path.join(spaceRoot, 'notes'), configFile: path.join(spaceRoot, 'workspace.json'), spaceId }
 }
 
 async function listWorkspaces() {
@@ -406,6 +415,7 @@ async function listMarkdownFiles(directory = activePaths().notesDir, relativeDir
   const notes = []
   const folders = new Set()
   for (const item of items) {
+    if (item.name === '.attachments') continue
     const absolute = path.join(directory, item.name)
     const relative = path.join(relativeDirectory, item.name)
     if (item.isDirectory()) {
@@ -498,6 +508,71 @@ async function updateNoteFile(id, data) {
   return parseMarkdownFile(serializeMarkdown(note), relativePath, Date.now())
 }
 
+function attachmentDirectory(noteId) {
+  const { notesDir } = activePaths()
+  const safeId = createHash('sha256').update(noteId).digest('hex')
+  return path.join(notesDir, '.attachments', safeId)
+}
+
+async function saveNoteAttachment(request, noteId, url) {
+  if (!await findNoteById(noteId)) throw Object.assign(new Error('Note not found.'), { status: 404 })
+  const suppliedName = url.searchParams.get('filename') || ''
+  const baseName = path.basename(path.win32.basename(suppliedName)).normalize('NFC')
+  const displayName = baseName.replace(/[^\p{L}\p{N}._ -]/gu, '_').trim()
+  if (!displayName || displayName === '.' || displayName === '..' || baseName.length > 180) {
+    throw Object.assign(new Error('Invalid attachment filename.'), { status: 400 })
+  }
+  const suppliedExtension = path.extname(displayName).toLowerCase()
+  const extension = /^\.[a-z0-9]{1,16}$/.test(suppliedExtension) ? suppliedExtension : ''
+  const contentType = inlineImageTypes[extension]
+  const storedName = `${randomUUID()}${extension}`
+  const directory = attachmentDirectory(noteId)
+  await fs.mkdir(directory, { recursive: true })
+  const target = path.join(directory, storedName)
+  const chunks = []
+  let size = 0
+  for await (const chunk of request) {
+    size += chunk.length
+    if (size > maxAttachmentBytes) {
+      await fs.rm(target, { force: true })
+      throw Object.assign(new Error('Attachment exceeds the 20 MB limit.'), { status: 413 })
+    }
+    chunks.push(chunk)
+  }
+  if (size === 0) throw Object.assign(new Error('Attachment is empty.'), { status: 400 })
+  await fs.writeFile(target, Buffer.concat(chunks), { flag: 'wx' })
+  const { spaceId } = activePaths()
+  const urlPath = `/api/attachments/${encodeURIComponent(noteId)}/${storedName}?space=${encodeURIComponent(spaceId)}`
+  const markdownLabel = displayName.replace(/[\\[\]]/g, '\\$&')
+  return {
+    name: displayName,
+    url: urlPath,
+    image: Boolean(contentType),
+    markdown: contentType ? `![${markdownLabel}](${urlPath})` : `[${markdownLabel}](${urlPath})`,
+  }
+}
+
+async function serveNoteAttachment(response, noteId, storedName) {
+  if (!await findNoteById(noteId)) throw Object.assign(new Error('Note not found.'), { status: 404 })
+  if (!/^[0-9a-f-]{36}(?:\.[a-z0-9]{1,16})?$/i.test(storedName)) {
+    throw Object.assign(new Error('Attachment not found.'), { status: 404 })
+  }
+  const extension = path.extname(storedName).toLowerCase()
+  const contentType = inlineImageTypes[extension]
+  const target = path.join(attachmentDirectory(noteId), storedName)
+  const content = await fs.readFile(target).catch((error) => {
+    if (error.code === 'ENOENT') throw Object.assign(new Error('Attachment not found.'), { status: 404 })
+    throw error
+  })
+  response.writeHead(200, {
+    'Content-Type': contentType || 'application/octet-stream',
+    'Content-Disposition': contentType ? 'inline' : 'attachment',
+    'X-Content-Type-Options': 'nosniff',
+    'Content-Length': content.length,
+  })
+  response.end(content)
+}
+
 async function createWorkspaceSpace(data) {
   const name = String(data.name || '').trim().slice(0, 100)
   if (!name) throw Object.assign(new Error('Workspace name is required.'), { status: 400 })
@@ -541,6 +616,14 @@ async function handleApi(request, response, url) {
     return sendJson(response, 200, await deleteWorkspaceSpace(decodeURIComponent(workspaceRoute[1])))
   }
   const { notesDir } = activePaths()
+  const attachmentRoute = pathname.match(/^\/api\/attachments\/([^/]+)\/([^/]+)$/)
+  if (request.method === 'GET' && attachmentRoute) {
+    return serveNoteAttachment(response, decodeURIComponent(attachmentRoute[1]), decodeURIComponent(attachmentRoute[2]))
+  }
+  const noteAttachmentRoute = pathname.match(/^\/api\/notes\/([^/]+)\/attachments$/)
+  if (request.method === 'POST' && noteAttachmentRoute) {
+    return sendJson(response, 201, await saveNoteAttachment(request, decodeURIComponent(noteAttachmentRoute[1]), url))
+  }
   if (request.method === 'GET' && pathname === '/api/workspace') {
     return sendJson(response, 200, await getWorkspace())
   }
@@ -610,6 +693,7 @@ async function handleApi(request, response, url) {
       const note = await findNoteById(id)
       if (!note) throw Object.assign(new Error('Note not found.'), { status: 404 })
       await fs.unlink(path.resolve(notesDir, note.filePath))
+      await fs.rm(attachmentDirectory(id), { recursive: true, force: true })
       return sendJson(response, 200, { ok: true })
     }
   }
