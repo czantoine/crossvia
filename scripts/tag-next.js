@@ -43,7 +43,7 @@ function createNextTag() {
     throw error
   }
 
-  console.log(`Pushed ${nextTag}. The Docker workflow will publish the matching image; no GitHub Release was created.`)
+  console.log(`Pushed ${nextTag}. The workflow will publish the matching Docker image and create its GitHub Release after checks pass.`)
 }
 
 try {

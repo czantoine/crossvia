@@ -56,9 +56,9 @@ After committing and pushing your changes to `main`, run this command from a cle
 npm run tag:next
 ```
 
-The command fetches existing tags, selects the next `vMAJOR.MINOR` value, creates an annotated Git tag, and pushes it to `origin`. It starts the Docker workflow, which publishes the matching image tag. With no existing version tag, it starts at `v0.1`; after `v0.9`, it advances to `v1.0`.
+The command fetches existing tags, selects the next `vMAJOR.MINOR` value, creates an annotated Git tag, and pushes it to `origin`. The workflow publishes a Docker image and creates a GitHub Release with generated notes, both using that tag. With no existing version tag, it starts at `v0.1`; after `v0.9`, it advances to `v1.0`.
 
-This command does not create a GitHub Release or modify `package.json`. It requires the current branch to be `main`, a clean working tree, and a local `main` that matches `origin/main`.
+This command does not modify `package.json`. It requires the current branch to be `main`, a clean working tree, and a local `main` that matches `origin/main`.
 
 ## Update an installation
 

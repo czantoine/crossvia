@@ -49,19 +49,6 @@ npm run dev
 
 Open the URL printed in the terminal. The development server listens on `127.0.0.1:5173` by default.
 
-## Commands
-
-```sh
-npm run dev       # Start the app in development mode
-npm start         # Serve the production build
-npm test
-npm run lint
-npm run build
-npm run tag:next  # Create and push the next Docker version tag from main
-```
-
-Run `npm run build` before `npm start`. The API tests use a temporary data directory; they do not alter your local notes.
-
 ## Stored data
 
 By default, the server stores notes and settings in `data/`. Notes are Markdown files under `data/spaces/<space-id>/notes/`; workspace settings are JSON files. The `data/` directory is ignored by Git and excluded from Docker builds. Back it up to preserve your work. Set `CROSSVIA_DATA_DIR` to use another directory.
@@ -79,22 +66,9 @@ docker run -d --name crossvia --publish 5173:5173 --volume crossvia-data:/data c
 
 The container listens on port `5173` and stores files in `/data`. The named volume preserves data when the container is replaced. The image does not include local workspace files.
 
-To enable Docker Hub publishing, add `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN` as repository Actions secrets. The workflow tests and builds the project before publishing `<dockerhub-username>/crossvia` from `main`, version tags beginning with `v`, or a manual run.
-
-To publish a numbered Docker image, commit and push your changes to `main`, make sure the working tree is clean, then run `npm run tag:next`. It pushes the next tag (`v0.1`, `v0.2`, ... `v0.9`, `v1.0`) and starts the Docker workflow. This creates a Git tag only; it does not create a GitHub Release or change the npm package version.
-
 ## Documentation
 
-The documentation is written in Markdown and built with MkDocs Material. Preview it locally with:
-
-```sh
-python3 -m venv .venv
-source .venv/bin/activate
-pip install -r requirements-docs.txt
-mkdocs serve
-```
-
-Run `mkdocs build --strict` to check the documentation. GitHub Actions publishes the site from `main` to [GitHub Pages](https://czantoine.github.io/crossvia/). For a fork, set **Settings → Pages → Build and deployment → Source** to **GitHub Actions**. Pages hosts the docs only; the app requires its Node.js server and persistent storage.
+Browse the [Crossvia documentation](https://czantoine.github.io/crossvia/).
 
 ## Environment variables
 
