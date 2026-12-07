@@ -1,0 +1,249 @@
+import assert from 'node:assert/strict'
+import { request as httpRequest } from 'node:http'
+import { spawn } from 'node:child_process'
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import os from 'node:os'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+const projectRoot = path.dirname(path.dirname(fileURLToPath(import.meta.url)))
+let server
+let dataDirectory
+let baseUrl
+
+function request(pathname, { method = 'GET', body } = {}) {
+  return new Promise((resolve, reject) => {
+    const url = new URL(pathname, baseUrl)
+    const outgoing = httpRequest(url, {
+      method,
+      headers: body === undefined ? {} : { 'Content-Type': 'application/json' },
+    }, (response) => {
+      const chunks = []
+      response.on('data', (chunk) => chunks.push(chunk))
+      response.on('end', () => {
+        const content = Buffer.concat(chunks).toString('utf8')
+        resolve({ status: response.statusCode, body: content ? JSON.parse(content) : null })
+      })
+    })
+    outgoing.on('error', reject)
+    if (body !== undefined) outgoing.write(JSON.stringify(body))
+    outgoing.end()
+  })
+}
+
+async function startServer() {
+  dataDirectory = await mkdtemp(path.join(os.tmpdir(), 'crossvia-tests-'))
+  server = spawn(process.execPath, ['server.js'], {
+    cwd: projectRoot,
+    env: {
+      ...process.env,
+      PORT: '0',
+      HOST: '127.0.0.1',
+      CROSSVIA_DATA_DIR: dataDirectory,
+      CROSSVIA_VERSION: 'dev',
+      CROSSVIA_UPDATE_CHECK: 'false',
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  })
+
+  let output = ''
+  let errors = ''
+  server.stdout.setEncoding('utf8')
+  server.stderr.setEncoding('utf8')
+  server.stderr.on('data', (chunk) => { errors += chunk })
+  await new Promise((resolve, reject) => {
+    const timeout = setTimeout(() => reject(new Error(`Server did not start. ${output} ${errors}`)), 10_000)
+    server.stdout.on('data', (chunk) => {
+      output += chunk
+      const match = output.match(/http:\/\/127\.0\.0\.1:(\d+)/)
+      if (!match) return
+      clearTimeout(timeout)
+      baseUrl = match[0]
+      resolve()
+    })
+    server.once('error', reject)
+    server.once('exit', (code) => reject(new Error(`Server exited during startup with code ${code}. ${output}`)))
+  })
+}
+
+async function stopServer() {
+  if (server && server.exitCode === null) {
+    server.kill('SIGTERM')
+    await new Promise((resolve) => server.once('exit', resolve))
+  }
+  if (dataDirectory) await rm(dataDirectory, { recursive: true, force: true })
+}
+
+
+async function runTest(name, callback) {
+  await callback()
+  console.log(`PASS ${name}`)
+}
+
+async function main() {
+  await startServer()
+  await runTest('starts with an isolated workspace registry and default settings', async () => {
+    const spacesResponse = await request('/api/workspaces')
+    assert.equal(spacesResponse.status, 200)
+    assert.deepEqual(spacesResponse.body.map(({ id }) => id), ['camping', 'atelier', 'personnel'])
+
+    const workspaceResponse = await request('/api/workspace')
+    assert.equal(workspaceResponse.status, 200)
+    assert.equal(workspaceResponse.body.settings.locale, 'en')
+    assert.deepEqual(workspaceResponse.body.notes, [])
+
+    const atelierResponse = await request('/api/workspace?space=atelier')
+    assert.equal(atelierResponse.status, 200)
+    assert.deepEqual(atelierResponse.body.notes, [])
+    assert.deepEqual(atelierResponse.body.projects, [])
+  })
+
+  await runTest('can disable update checks without contacting GitHub', async () => {
+    const response = await request('/api/update')
+    assert.equal(response.status, 200)
+    assert.deepEqual(response.body, {
+      enabled: false,
+      currentVersion: 'dev',
+      latestVersion: null,
+      updateAvailable: false,
+    })
+  })
+
+  await runTest('persists folder colors for an empty workspace', async () => {
+    const updateResponse = await request('/api/workspace?space=camping', {
+      method: 'PUT',
+      body: { folderColors: { Unfiled: '#ff00ff' } },
+    })
+    assert.equal(updateResponse.status, 200)
+    const workspace = await request('/api/workspace?space=camping')
+    assert.equal(workspace.body.folderColors.Unfiled, '#ff00ff')
+    assert.deepEqual(workspace.body.notes, [])
+  })
+
+  await runTest('renames folders and preserves nested notes and colors', async () => {
+    const createResponse = await request('/api/notes', {
+      method: 'POST',
+      body: { title: 'Folder note', folder: 'Drafts/Child', content: 'Keep this note' },
+    })
+    assert.equal(createResponse.status, 201)
+
+    const colorResponse = await request('/api/workspace', {
+      method: 'PUT',
+      body: { folderColors: { Drafts: '#ff00ff', 'Drafts/Child': '#00aacc' } },
+    })
+    assert.equal(colorResponse.status, 200)
+
+    const renameResponse = await request('/api/folders', {
+      method: 'PUT',
+      body: { from: 'Drafts', to: 'Archive' },
+    })
+    assert.equal(renameResponse.status, 200)
+    assert.deepEqual(renameResponse.body.folders, ['Archive', 'Archive/Child'])
+    assert.equal(renameResponse.body.notes[0].folder, 'Archive/Child')
+    assert.equal(renameResponse.body.notes[0].content, 'Keep this note')
+    assert.equal(renameResponse.body.folderColors.Archive, '#ff00ff')
+    assert.equal(renameResponse.body.folderColors['Archive/Child'], '#00aacc')
+
+    const persistedWorkspace = await request('/api/workspace')
+    assert.equal(persistedWorkspace.body.notes[0].folder, 'Archive/Child')
+    assert.equal(persistedWorkspace.body.folderColors.Archive, '#ff00ff')
+
+    const deleteResponse = await request(`/api/notes/${createResponse.body.id}`, { method: 'DELETE' })
+    assert.equal(deleteResponse.status, 200)
+  })
+
+  await runTest('rejects attempts to rename the virtual Unfiled root', async () => {
+    const response = await request('/api/folders', {
+      method: 'PUT',
+      body: { from: 'Unfiled', to: 'Renamed' },
+    })
+    assert.equal(response.status, 400)
+    assert.match(response.body.error, /not allowed/)
+  })
+
+  await runTest('deletes created workspaces but protects the legacy workspace', async () => {
+    const createResponse = await request('/api/workspaces', {
+      method: 'POST',
+      body: { name: 'Temporary space' },
+    })
+    assert.equal(createResponse.status, 201)
+    const createdSpace = createResponse.body
+
+    const deleteResponse = await request(`/api/workspaces/${createdSpace.id}`, { method: 'DELETE' })
+    assert.equal(deleteResponse.status, 200)
+    assert.equal(deleteResponse.body.some((space) => space.id === createdSpace.id), false)
+
+    const protectedResponse = await request('/api/workspaces/camping', { method: 'DELETE' })
+    assert.equal(protectedResponse.status, 400)
+    assert.match(protectedResponse.body.error, /cannot be deleted/)
+  })
+
+  await runTest('creates, updates, and deletes Markdown notes through the API', async () => {
+    const createResponse = await request('/api/notes', {
+      method: 'POST',
+      body: { title: 'Release notes', folder: 'Planning', content: 'First draft' },
+    })
+    assert.equal(createResponse.status, 201)
+    assert.equal(createResponse.body.title, 'Release notes')
+    assert.equal(createResponse.body.folder, 'Planning')
+    assert.equal(createResponse.body.content, 'First draft')
+
+    const updateResponse = await request(`/api/notes/${createResponse.body.id}`, {
+      method: 'PUT',
+      body: { title: 'Launch notes', folder: 'Planning/Launch', content: 'Ready to ship' },
+    })
+    assert.equal(updateResponse.status, 200)
+    assert.equal(updateResponse.body.folder, 'Planning/Launch')
+    assert.equal(updateResponse.body.filePath, 'Planning/Launch/Launch-notes.md')
+    assert.equal(updateResponse.body.content, 'Ready to ship')
+    const storedNote = await readFile(path.join(dataDirectory, 'spaces', 'camping', 'notes', updateResponse.body.filePath), 'utf8')
+    assert.match(storedNote, /Ready to ship/)
+
+    const deleteResponse = await request(`/api/notes/${createResponse.body.id}`, { method: 'DELETE' })
+    assert.equal(deleteResponse.status, 200)
+    assert.equal((await request('/api/workspace')).body.notes.length, 0)
+  })
+
+  await runTest('rejects note paths that escape the notes directory', async () => {
+    const response = await request('/api/notes', {
+      method: 'POST',
+      body: { title: 'Outside note', folder: '../outside' },
+    })
+    assert.equal(response.status, 400)
+    assert.match(response.body.error, /Invalid folder path/)
+  })
+
+  await runTest('persists team roles, salaries, and linked notes in project data', async () => {
+    const memberDetails = {
+      role: 'Project lead',
+      salaryAmount: 120000,
+      salaryFrequency: 'annual',
+      noteIds: ['note-1'],
+    }
+    const updateResponse = await request('/api/workspace', {
+      method: 'PUT',
+      body: {
+        projects: [{
+          id: 'project-1',
+          name: 'Research',
+          description: '',
+          status: 'Planning',
+          members: ['Avery'],
+          memberDetails: [memberDetails],
+          entries: [],
+          tasks: [],
+        }],
+      },
+    })
+    assert.equal(updateResponse.status, 200)
+    const workspace = await request('/api/workspace')
+    assert.deepEqual(workspace.body.projects[0].memberDetails[0], memberDetails)
+  })
+}
+
+main()
+  .catch((error) => {
+    console.error(error)
+    process.exitCode = 1
+  })
+  .finally(stopServer)

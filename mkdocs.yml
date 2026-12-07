@@ -1,0 +1,59 @@
+site_name: Crossvia Documentation
+site_description: Setup, data storage, development, and deployment instructions for Crossvia.
+site_url: https://czantoine.github.io/crossvia/
+repo_url: https://github.com/czantoine/crossvia
+repo_name: czantoine/crossvia
+edit_uri: edit/main/docs/
+
+copyright: Copyright (c) 2026 Antoine CICHOWICZ
+
+extra:
+  social:
+    - icon: fontawesome/brands/github
+      link: https://github.com/czantoine/crossvia
+    - icon: fontawesome/brands/twitter
+      link: https://twitter.com/cz_antoine
+    - icon: fontawesome/brands/linkedin
+      link: https://www.linkedin.com/in/antoine-cichowicz-837575b1/
+
+nav:
+  - Overview: index.md
+  - User guide: usage.md
+  - Operations: operations.md
+  - Development: development.md
+  - About: about.md
+
+theme:
+  name: material
+  language: en
+  features:
+    - navigation.sections
+    - navigation.top
+    - content.code.copy
+    - search.suggest
+  palette:
+    - scheme: default
+      primary: green
+      accent: lime
+      toggle:
+        icon: material/brightness-7
+        name: Switch to dark mode
+    - scheme: slate
+      primary: green
+      accent: lime
+      toggle:
+        icon: material/brightness-4
+        name: Switch to light mode
+
+markdown_extensions:
+  - admonition
+  - attr_list
+  - pymdownx.emoji:
+      emoji_index: !!python/name:material.extensions.emoji.twemoji
+      emoji_generator: !!python/name:material.extensions.emoji.to_svg
+  - tables
+  - toc:
+      permalink: true
+
+plugins:
+  - search

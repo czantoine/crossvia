@@ -1,0 +1,740 @@
+import { createServer } from 'node:http'
+import { createHash, randomUUID } from 'node:crypto'
+import { execFileSync } from 'node:child_process'
+import { AsyncLocalStorage } from 'node:async_hooks'
+import { request as httpsRequest } from 'node:https'
+import { promises as fs } from 'node:fs'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { isNewerVersionTag, latestVersionTag, parseVersionTag } from './scripts/next-version-tag.js'
+
+const root = path.dirname(fileURLToPath(import.meta.url))
+const dataDir = path.resolve(process.env.CROSSVIA_DATA_DIR || path.join(root, 'data'))
+const legacyNotesDir = path.join(dataDir, 'notes')
+const legacyConfigFile = path.join(dataDir, 'workspace.json')
+const spacesDir = path.join(dataDir, 'spaces')
+const spacesFile = path.join(dataDir, 'spaces.json')
+const distDir = path.join(root, 'dist')
+const development = process.argv.includes('--dev')
+const maxBodyBytes = 2 * 1024 * 1024
+const updateCacheTtlMs = 24 * 60 * 60 * 1000
+const workspaceStorage = new AsyncLocalStorage()
+let updateCache = { expiresAt: 0, latestVersion: null }
+let updateRequest
+let vite
+
+const starterConfig = {
+  schemaVersion: 1,
+  workspaceName: 'My workspace',
+  settings: { locale: 'en', theme: 'light', currency: 'USD' },
+  folderColors: {},
+  graphPositions: {},
+  projects: [],
+}
+
+function readGitVersion() {
+  try {
+    return execFileSync('git', ['describe', '--tags', '--match', 'v[0-9]*', '--abbrev=0'], {
+      cwd: root,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim()
+  } catch {
+    return 'dev'
+  }
+}
+
+const currentVersion = process.env.CROSSVIA_VERSION?.trim() || readGitVersion()
+
+function fetchLatestVersion() {
+  return new Promise((resolve) => {
+    let settled = false
+    const finish = (version) => {
+      if (settled) return
+      settled = true
+      resolve(version)
+    }
+    const outgoing = httpsRequest({
+      hostname: 'api.github.com',
+      path: '/repos/czantoine/crossvia/tags?per_page=100',
+      headers: {
+        Accept: 'application/vnd.github+json',
+        'User-Agent': 'Crossvia-update-check',
+      },
+    }, (response) => {
+      if (response.statusCode !== 200) {
+        response.resume()
+        finish(null)
+        return
+      }
+
+      const chunks = []
+      let size = 0
+      response.setEncoding('utf8')
+      response.on('data', (chunk) => {
+        size += Buffer.byteLength(chunk)
+        if (size > 512 * 1024) {
+          outgoing.destroy()
+          finish(null)
+          return
+        }
+        chunks.push(chunk)
+      })
+      response.on('end', () => {
+        try {
+          const tags = JSON.parse(chunks.join(''))
+          finish(Array.isArray(tags)
+            ? latestVersionTag(tags.map((tag) => tag?.name).filter((tag) => typeof tag === 'string'))
+            : null)
+        } catch {
+          finish(null)
+        }
+      })
+      response.on('aborted', () => finish(null))
+    })
+
+    outgoing.setTimeout(5000, () => outgoing.destroy())
+    outgoing.on('error', () => finish(null))
+    outgoing.end()
+  })
+}
+
+async function getLatestVersion() {
+  if (Date.now() < updateCache.expiresAt) return updateCache.latestVersion
+  if (!updateRequest) {
+    updateRequest = fetchLatestVersion()
+      .then((latestVersion) => {
+        updateCache = { expiresAt: Date.now() + updateCacheTtlMs, latestVersion }
+        return latestVersion
+      })
+      .finally(() => { updateRequest = null })
+  }
+  return updateRequest
+}
+
+async function getUpdateStatus() {
+  const enabled = !['false', '0'].includes((process.env.CROSSVIA_UPDATE_CHECK || '').toLowerCase())
+  if (!enabled || !parseVersionTag(currentVersion)) {
+    return { enabled, currentVersion, latestVersion: null, updateAvailable: false }
+  }
+
+  const latestVersion = await getLatestVersion()
+  return {
+    enabled,
+    currentVersion,
+    latestVersion,
+    updateAvailable: Boolean(latestVersion && isNewerVersionTag(latestVersion, currentVersion)),
+  }
+}
+
+function sendJson(response, status, value) {
+  response.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' })
+  response.end(JSON.stringify(value))
+}
+
+function activePaths() {
+  return workspaceStorage.getStore() ?? { notesDir: legacyNotesDir, configFile: legacyConfigFile }
+}
+
+function slugify(value) {
+  return value.normalize('NFKD').replace(/[\u0300-\u036f]/g, '').replace(/[^a-zA-Z0-9 _-]/g, '').trim().replace(/[\s_]+/g, '-') || 'untitled'
+}
+
+function folderSegments(value = '') {
+  if (!value || value === 'Unfiled' || value === 'Sans dossier') return []
+  const segments = value.replace(/\\/g, '/').split('/')
+  if (segments.some((segment) => !segment.trim() || segment.trim() === '.' || segment.trim() === '..')) {
+    throw Object.assign(new Error('Invalid folder path.'), { status: 400 })
+  }
+  return segments.map((segment) => segment.normalize('NFC').replace(/[^\p{L}\p{N} _-]/gu, '').trim())
+}
+
+function safeFolderPath(folder = '') {
+  const { notesDir } = activePaths()
+  const target = path.resolve(notesDir, ...folderSegments(folder))
+  if (target !== notesDir && !target.startsWith(`${notesDir}${path.sep}`)) {
+    throw Object.assign(new Error('Folder path is outside the notes directory.'), { status: 400 })
+  }
+  return target
+}
+
+async function readJsonBody(request) {
+  const chunks = []
+  let size = 0
+  for await (const chunk of request) {
+    size += chunk.length
+    if (size > maxBodyBytes) throw Object.assign(new Error('Request body is too large.'), { status: 413 })
+    chunks.push(chunk)
+  }
+  try {
+    return JSON.parse(Buffer.concat(chunks).toString('utf8'))
+  } catch {
+    throw Object.assign(new Error('Request body must be valid JSON.'), { status: 400 })
+  }
+}
+
+async function readConfig(filePath = activePaths().configFile) {
+  try {
+    return JSON.parse(await fs.readFile(filePath, 'utf8'))
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error
+    await writeConfig(starterConfig, filePath)
+    return starterConfig
+  }
+}
+
+async function writeConfig(config, filePath = activePaths().configFile) {
+  const temporary = `${filePath}.${randomUUID()}.tmp`
+  await fs.writeFile(temporary, `${JSON.stringify(config, null, 2)}\n`, 'utf8')
+  await fs.rename(temporary, filePath)
+}
+
+async function pathExists(filePath) {
+  try {
+    await fs.lstat(filePath)
+    return true
+  } catch (error) {
+    if (error.code === 'ENOENT') return false
+    throw error
+  }
+}
+
+async function readSpaceRegistry() {
+  try {
+    const registry = JSON.parse(await fs.readFile(spacesFile, 'utf8'))
+    if (!Array.isArray(registry.spaces)
+      || !registry.spaces.some((space) => space.id === 'camping')
+      || registry.spaces.some((space) => !space || typeof space.id !== 'string' || !/^[a-z0-9][a-z0-9-]{0,80}$/.test(space.id))) {
+      throw new Error('Invalid workspace registry.')
+    }
+    return registry
+  } catch (error) {
+    if (error.code === 'ENOENT') throw error
+    throw Object.assign(new Error('Workspace registry is invalid.'), { status: 500 })
+  }
+}
+
+async function writeSpaceRegistry(registry) {
+  const temporary = `${spacesFile}.${randomUUID()}.tmp`
+  await fs.writeFile(temporary, `${JSON.stringify(registry, null, 2)}\n`, 'utf8')
+  await fs.rename(temporary, spacesFile)
+}
+
+function emptySpaceConfig(name, icon, settings = starterConfig.settings) {
+  return {
+    ...starterConfig,
+    workspaceName: name,
+    workspaceIcon: icon,
+    settings: { ...settings },
+    folderColors: {},
+    graphPositions: {},
+    projects: [],
+  }
+}
+
+async function ensureSpaceDirectory(id, name, icon, settings) {
+  const spaceRoot = path.join(spacesDir, id)
+  await fs.mkdir(path.join(spaceRoot, 'notes'), { recursive: true })
+  const configPath = id === 'camping' ? legacyConfigFile : path.join(spaceRoot, 'workspace.json')
+  if (!await pathExists(configPath)) await writeConfig(emptySpaceConfig(name, icon, settings), configPath)
+}
+
+async function migrateLegacyWorkspace(current) {
+  const tree = await listMarkdownFiles(path.join(spacesDir, 'camping', 'notes'))
+  const atelierFolders = new Set(['Getting started', 'Operations', 'Studio', 'Projects'])
+  const personnelFolders = new Set(['Personal'])
+  const folderDestinations = [
+    ...[...atelierFolders].map((folder) => ({ folder, spaceId: 'atelier' })),
+    ...[...personnelFolders].map((folder) => ({ folder, spaceId: 'personnel' })),
+  ]
+  const hasProjectNotes = tree.notes.some((note) => note.folder === 'Projects' || note.folder.startsWith('Projects/'))
+  const movedNoteIds = new Set(tree.notes
+    .filter((note) => atelierFolders.has(note.folder.split('/')[0]) || personnelFolders.has(note.folder.split('/')[0]))
+    .map((note) => note.id))
+
+  for (const { folder, spaceId } of folderDestinations.filter(({ folder }) => folder !== 'Projects' || hasProjectNotes)) {
+    const source = path.join(spacesDir, 'camping', 'notes', folder)
+    if (!await pathExists(source)) continue
+    const target = path.join(spacesDir, spaceId, 'notes', folder)
+    if (await pathExists(target)) throw new Error(`Cannot migrate ${folder}: the destination already exists.`)
+    await fs.rename(source, target)
+  }
+
+  const atelierConfigPath = path.join(spacesDir, 'atelier', 'workspace.json')
+  const personnelConfigPath = path.join(spacesDir, 'personnel', 'workspace.json')
+  const atelierConfig = await readConfig(atelierConfigPath)
+  const personnelConfig = await readConfig(personnelConfigPath)
+  const projects = Array.isArray(current.projects) ? current.projects : []
+  const atelierProjects = projects.filter((project) => ['studio-launch', 'field-notes'].includes(project.id))
+  const movedProjects = new Set(atelierProjects)
+  const movedFolderRoots = new Set([...atelierFolders, ...personnelFolders])
+  const colors = current.folderColors && typeof current.folderColors === 'object' ? current.folderColors : {}
+  const graphPositions = current.graphPositions && typeof current.graphPositions === 'object' ? current.graphPositions : {}
+
+  atelierConfig.projects = atelierProjects
+  atelierConfig.folderColors = Object.fromEntries(Object.entries(colors).filter(([folder]) => atelierFolders.has(folder.split('/')[0])))
+  atelierConfig.graphPositions = Object.fromEntries(Object.entries(graphPositions).filter(([id]) => movedNoteIds.has(id)))
+  personnelConfig.folderColors = Object.fromEntries(Object.entries(colors).filter(([folder]) => personnelFolders.has(folder.split('/')[0])))
+  personnelConfig.graphPositions = {}
+  current.projects = projects.filter((project) => !movedProjects.has(project))
+  current.folderColors = Object.fromEntries(Object.entries(colors).filter(([folder]) => !movedFolderRoots.has(folder.split('/')[0])))
+  current.graphPositions = Object.fromEntries(Object.entries(graphPositions).filter(([id]) => !movedNoteIds.has(id)))
+
+  await Promise.all([
+    writeConfig(atelierConfig, atelierConfigPath),
+    writeConfig(personnelConfig, personnelConfigPath),
+    writeConfig(current, legacyConfigFile),
+  ])
+}
+
+async function initializeSpaces() {
+  await fs.mkdir(spacesDir, { recursive: true })
+  const campingRoot = path.join(spacesDir, 'camping')
+  const campingNotes = path.join(campingRoot, 'notes')
+  await fs.mkdir(campingRoot, { recursive: true })
+
+  if (!await pathExists(spacesFile)) {
+    const legacyStats = await fs.lstat(legacyNotesDir).catch((error) => error.code === 'ENOENT' ? null : Promise.reject(error))
+    const legacyTree = legacyStats && !legacyStats.isSymbolicLink()
+      ? await listMarkdownFiles(legacyNotesDir)
+      : { notes: [] }
+    if (legacyStats && !legacyStats.isSymbolicLink()) {
+      if (await pathExists(campingNotes)) throw new Error('Cannot migrate notes: the Camping workspace already has a notes folder.')
+      await fs.rename(legacyNotesDir, campingNotes)
+    } else if (!await pathExists(campingNotes)) {
+      await fs.mkdir(campingNotes, { recursive: true })
+    }
+    if (!await pathExists(legacyNotesDir)) {
+      await fs.symlink(path.relative(dataDir, campingNotes), legacyNotesDir, 'dir')
+    }
+
+    const current = await readConfig(legacyConfigFile)
+    await ensureSpaceDirectory('camping', current.workspaceName || 'Camping', current.workspaceIcon || '', current.settings)
+    await ensureSpaceDirectory('atelier', 'Atelier', '🎨', current.settings)
+    await ensureSpaceDirectory('personnel', 'Personnel', '🏡', current.settings)
+    await migrateLegacyWorkspace(current)
+    await writeSpaceRegistry({
+      spaces: [
+        { id: 'camping' },
+        { id: 'atelier' },
+        { id: 'personnel' },
+      ],
+    })
+    return
+  }
+
+  const registry = await readSpaceRegistry()
+  const current = await readConfig(legacyConfigFile)
+  await ensureSpaceDirectory('camping', current.workspaceName || 'Camping', current.workspaceIcon || '', current.settings)
+  for (const space of registry.spaces) {
+    if (space.id === 'camping') continue
+    const spaceRoot = path.join(spacesDir, space.id)
+    const configPath = path.join(spaceRoot, 'workspace.json')
+    await fs.mkdir(path.join(spaceRoot, 'notes'), { recursive: true })
+    if (!await pathExists(configPath)) {
+      await writeConfig(emptySpaceConfig(space.name || space.id, space.icon || '', current.settings), configPath)
+    }
+  }
+  if (!await pathExists(legacyNotesDir)) {
+    await fs.symlink(path.relative(dataDir, campingNotes), legacyNotesDir, 'dir')
+  }
+}
+
+async function workspacePaths(spaceId) {
+  const registry = await readSpaceRegistry()
+  if (!registry.spaces.some((space) => space.id === spaceId)) {
+    throw Object.assign(new Error('Workspace not found.'), { status: 404 })
+  }
+  if (spaceId === 'camping') return { notesDir: path.join(spacesDir, 'camping', 'notes'), configFile: legacyConfigFile }
+  const spaceRoot = path.join(spacesDir, spaceId)
+  return { notesDir: path.join(spaceRoot, 'notes'), configFile: path.join(spaceRoot, 'workspace.json') }
+}
+
+async function listWorkspaces() {
+  const registry = await readSpaceRegistry()
+  return Promise.all(registry.spaces.map(async (space) => {
+    const paths = await workspacePaths(space.id)
+    const config = await readConfig(paths.configFile)
+    return {
+      id: space.id,
+      name: config.workspaceName || space.name || space.id,
+      icon: config.workspaceIcon || '',
+    }
+  }))
+}
+
+async function writeMarkdownFile(filePath, content) {
+  const temporary = `${filePath}.${randomUUID()}.tmp`
+  await fs.writeFile(temporary, content, 'utf8')
+  await fs.rename(temporary, filePath)
+}
+
+function parseMarkdownFile(source, relativePath, modifiedAt) {
+  const match = source.match(/^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n){0,2}([\s\S]*)$/)
+  const fields = {}
+  if (match) {
+    for (const line of match[1].split(/\r?\n/)) {
+      const field = line.match(/^([a-zA-Z]+):\s*(.*)$/)
+      if (!field) continue
+      try {
+        fields[field[1]] = field[2].startsWith('"') ? JSON.parse(field[2]) : field[2]
+      } catch {
+        fields[field[1]] = field[2]
+      }
+    }
+  }
+  const folder = path.dirname(relativePath) === '.' ? 'Unfiled' : path.dirname(relativePath).split(path.sep).join('/')
+  const fileName = path.basename(relativePath)
+  const fallbackId = createHash('sha1').update(relativePath).digest('hex')
+  return {
+    id: fields.id || fallbackId,
+    title: fields.title || path.basename(fileName, '.md'),
+    folder,
+    filePath: relativePath.split(path.sep).join('/'),
+    content: match ? match[2] : source,
+    color: fields.color || 'mint',
+    updated: new Date(modifiedAt).toLocaleDateString('en-US', { month: 'short', day: 'numeric' }),
+  }
+}
+
+function serializeMarkdown(note) {
+  return `---\nid: ${note.id}\ntitle: ${JSON.stringify(note.title)}\ncolor: ${note.color || 'mint'}\n---\n\n${note.content || ''}`
+}
+
+async function listMarkdownFiles(directory = activePaths().notesDir, relativeDirectory = '') {
+  const items = await fs.readdir(directory, { withFileTypes: true })
+  const notes = []
+  const folders = new Set()
+  for (const item of items) {
+    const absolute = path.join(directory, item.name)
+    const relative = path.join(relativeDirectory, item.name)
+    if (item.isDirectory()) {
+      const folderName = relative.split(path.sep).join('/')
+      folders.add(folderName)
+      const nested = await listMarkdownFiles(absolute, relative)
+      nested.notes.forEach((note) => notes.push(note))
+      nested.folders.forEach((folder) => folders.add(folder))
+      continue
+    }
+    if (!item.isFile() || !item.name.toLowerCase().endsWith('.md')) continue
+    const [source, stats] = await Promise.all([fs.readFile(absolute, 'utf8'), fs.stat(absolute)])
+    notes.push(parseMarkdownFile(source, relative, stats.mtimeMs))
+  }
+  return { notes, folders: [...folders] }
+}
+
+async function getWorkspace() {
+  const [config, tree] = await Promise.all([readConfig(), listMarkdownFiles()])
+  return {
+    workspaceName: config.workspaceName || starterConfig.workspaceName,
+    workspaceIcon: typeof config.workspaceIcon === 'string' ? config.workspaceIcon : '',
+    settings: { ...starterConfig.settings, ...(config.settings || {}) },
+    folderColors: config.folderColors && typeof config.folderColors === 'object' ? config.folderColors : {},
+    graphPositions: config.graphPositions && typeof config.graphPositions === 'object' ? config.graphPositions : {},
+    projects: Array.isArray(config.projects) ? config.projects : [],
+    notes: tree.notes.sort((left, right) => left.folder.localeCompare(right.folder) || left.title.localeCompare(right.title)),
+    folders: tree.folders.sort((left, right) => left.localeCompare(right)),
+  }
+}
+
+async function findNoteById(id) {
+  const workspace = await getWorkspace()
+  return workspace.notes.find((note) => note.id === id)
+}
+
+async function createNoteFile(data) {
+  const { notesDir } = activePaths()
+  const title = String(data.title || 'Untitled note').trim().slice(0, 180) || 'Untitled note'
+  const folder = String(data.folder || 'Unfiled')
+  const directory = safeFolderPath(folder)
+  await fs.mkdir(directory, { recursive: true })
+  const base = slugify(title)
+  const id = randomUUID()
+  let suffix = 1
+  let filePath = path.join(directory, `${base}.md`)
+  while (true) {
+    try {
+      await fs.access(filePath)
+      suffix += 1
+      filePath = path.join(directory, `${base}-${suffix}.md`)
+    } catch {
+      break
+    }
+  }
+  const note = { id, title, folder, color: data.color || 'mint', content: String(data.content || '') }
+  await writeMarkdownFile(filePath, serializeMarkdown(note))
+  const relativePath = path.relative(notesDir, filePath)
+  return parseMarkdownFile(serializeMarkdown(note), relativePath, Date.now())
+}
+
+async function updateNoteFile(id, data) {
+  const { notesDir } = activePaths()
+  const existing = await findNoteById(id)
+  if (!existing) throw Object.assign(new Error('Note not found.'), { status: 404 })
+  const title = String(data.title ?? existing.title).trim().slice(0, 180) || 'Untitled note'
+  const folder = String(data.folder ?? existing.folder)
+  const directory = safeFolderPath(folder)
+  await fs.mkdir(directory, { recursive: true })
+  const currentPath = path.resolve(notesDir, existing.filePath)
+  const targetPath = path.join(directory, `${slugify(title)}.md`)
+  if (targetPath !== currentPath) {
+    try {
+      await fs.access(targetPath)
+      throw Object.assign(new Error('A Markdown file with that name already exists in this folder.'), { status: 409 })
+    } catch (error) {
+      if (error.status) throw error
+      if (error.code !== 'ENOENT') throw error
+    }
+  }
+  const note = {
+    id,
+    title,
+    color: data.color ?? existing.color,
+    content: String(data.content ?? existing.content),
+  }
+  await writeMarkdownFile(targetPath, serializeMarkdown(note))
+  if (targetPath !== currentPath) await fs.unlink(currentPath)
+  const relativePath = path.relative(notesDir, targetPath)
+  return parseMarkdownFile(serializeMarkdown(note), relativePath, Date.now())
+}
+
+async function createWorkspaceSpace(data) {
+  const name = String(data.name || '').trim().slice(0, 100)
+  if (!name) throw Object.assign(new Error('Workspace name is required.'), { status: 400 })
+  const registry = await readSpaceRegistry()
+  const baseId = slugify(name).toLowerCase()
+  let id = baseId
+  let suffix = 1
+  while (registry.spaces.some((space) => space.id === id)) id = `${baseId}-${suffix++}`
+  const icon = typeof data.icon === 'string' && data.icon.length <= 16 ? data.icon : ''
+  const currentConfig = await readConfig(activePaths().configFile)
+  const paths = { notesDir: path.join(spacesDir, id, 'notes'), configFile: path.join(spacesDir, id, 'workspace.json') }
+  await fs.mkdir(paths.notesDir, { recursive: true })
+  await writeConfig(emptySpaceConfig(name, icon, currentConfig.settings), paths.configFile)
+  registry.spaces.push({ id })
+  await writeSpaceRegistry(registry)
+  return { id, name, icon }
+}
+
+async function deleteWorkspaceSpace(id) {
+  if (id === 'camping') throw Object.assign(new Error('The Camping workspace cannot be deleted.'), { status: 400 })
+  const registry = await readSpaceRegistry()
+  if (!registry.spaces.some((space) => space.id === id)) {
+    throw Object.assign(new Error('Workspace not found.'), { status: 404 })
+  }
+  await fs.rm(path.join(spacesDir, id), { recursive: true, force: true })
+  registry.spaces = registry.spaces.filter((space) => space.id !== id)
+  await writeSpaceRegistry(registry)
+  return listWorkspaces()
+}
+
+async function handleApi(request, response, url) {
+  const { pathname } = url
+  if (request.method === 'GET' && pathname === '/api/workspaces') {
+    return sendJson(response, 200, await listWorkspaces())
+  }
+  if (request.method === 'POST' && pathname === '/api/workspaces') {
+    return sendJson(response, 201, await createWorkspaceSpace(await readJsonBody(request)))
+  }
+  const workspaceRoute = pathname.match(/^\/api\/workspaces\/([^/]+)$/)
+  if (request.method === 'DELETE' && workspaceRoute) {
+    return sendJson(response, 200, await deleteWorkspaceSpace(decodeURIComponent(workspaceRoute[1])))
+  }
+  const { notesDir } = activePaths()
+  if (request.method === 'GET' && pathname === '/api/workspace') {
+    return sendJson(response, 200, await getWorkspace())
+  }
+  if (request.method === 'PUT' && pathname === '/api/workspace') {
+    const body = await readJsonBody(request)
+    const config = await readConfig()
+    if (Array.isArray(body.projects)) config.projects = body.projects
+    if (body.folderColors && typeof body.folderColors === 'object') {
+      const entries = Object.entries(body.folderColors)
+      if (entries.length > 500 || entries.some(([folder, color]) => folder.length > 240 || typeof color !== 'string' || !/^#[0-9a-f]{6}$/i.test(color))) {
+        throw Object.assign(new Error('Invalid folder color settings.'), { status: 400 })
+      }
+      config.folderColors = Object.fromEntries(entries)
+    }
+    if (body.graphPositions && typeof body.graphPositions === 'object') {
+      const entries = Object.entries(body.graphPositions)
+      if (entries.length > 2000 || entries.some(([, point]) => !point || !Number.isFinite(point.x) || !Number.isFinite(point.y) || Math.abs(point.x) > 5000 || Math.abs(point.y) > 5000)) {
+        throw Object.assign(new Error('Invalid graph positions.'), { status: 400 })
+      }
+      config.graphPositions = Object.fromEntries(entries)
+    }
+    if (body.settings && typeof body.settings === 'object') {
+      const { locale, theme, currency } = body.settings
+      if (locale !== undefined && !['en', 'fr'].includes(locale)) throw Object.assign(new Error('Unsupported workspace language.'), { status: 400 })
+      if (theme !== undefined && !['light', 'dark'].includes(theme)) throw Object.assign(new Error('Unsupported color theme.'), { status: 400 })
+      if (currency !== undefined && !['USD', 'EUR', 'CAD', 'GBP'].includes(currency)) throw Object.assign(new Error('Unsupported currency.'), { status: 400 })
+      config.settings = { ...config.settings, ...(locale ? { locale } : {}), ...(theme ? { theme } : {}), ...(currency ? { currency } : {}) }
+    }
+    if (typeof body.workspaceName === 'string') config.workspaceName = body.workspaceName.trim().slice(0, 100) || starterConfig.workspaceName
+    if (typeof body.workspaceIcon === 'string') {
+      if (body.workspaceIcon.length > 16) throw Object.assign(new Error('Workspace icon is too long.'), { status: 400 })
+      config.workspaceIcon = body.workspaceIcon
+    }
+    await writeConfig(config)
+    return sendJson(response, 200, { ok: true })
+  }
+  if (request.method === 'POST' && pathname === '/api/notes') {
+    const note = await createNoteFile(await readJsonBody(request))
+    return sendJson(response, 201, note)
+  }
+  const noteRoute = pathname.match(/^\/api\/notes\/([^/]+)(?:\/(export))?$/)
+  if (noteRoute) {
+    const id = decodeURIComponent(noteRoute[1])
+    const exporting = Boolean(noteRoute[2])
+    if (request.method === 'GET' && exporting) {
+      const note = await findNoteById(id)
+      if (!note) throw Object.assign(new Error('Note not found.'), { status: 404 })
+      const absolute = path.resolve(notesDir, note.filePath)
+      response.writeHead(200, { 'Content-Type': 'text/markdown; charset=utf-8', 'Content-Disposition': `attachment; filename="${path.basename(note.filePath)}"` })
+      return response.end(await fs.readFile(absolute))
+    }
+    if (request.method === 'PUT' && !exporting) return sendJson(response, 200, await updateNoteFile(id, await readJsonBody(request)))
+    if (request.method === 'DELETE' && !exporting) {
+      const note = await findNoteById(id)
+      if (!note) throw Object.assign(new Error('Note not found.'), { status: 404 })
+      await fs.unlink(path.resolve(notesDir, note.filePath))
+      return sendJson(response, 200, { ok: true })
+    }
+  }
+  if (request.method === 'POST' && pathname === '/api/folders') {
+    const body = await readJsonBody(request)
+    const parent = String(body.parent || '')
+    const name = String(body.name || '').trim()
+    if (!name) throw Object.assign(new Error('Folder name is required.'), { status: 400 })
+    const folder = [parent, name].filter(Boolean).join('/')
+    const target = safeFolderPath(folder)
+    try {
+      await fs.access(target)
+      throw Object.assign(new Error('That folder already exists.'), { status: 409 })
+    } catch (error) {
+      if (error.status) throw error
+      if (error.code !== 'ENOENT') throw error
+    }
+    await fs.mkdir(target, { recursive: true })
+    return sendJson(response, 201, await getWorkspace())
+  }
+  if (request.method === 'PUT' && pathname === '/api/folders') {
+    const body = await readJsonBody(request)
+    const fromFolder = String(body.from || '')
+    const toFolder = String(body.to || '')
+    const source = safeFolderPath(fromFolder)
+    const target = safeFolderPath(toFolder)
+    if (source === target) return sendJson(response, 200, await getWorkspace())
+    if (source === notesDir || target === notesDir || target.startsWith(`${source}${path.sep}`)) {
+      throw Object.assign(new Error('That folder move is not allowed.'), { status: 400 })
+    }
+    try {
+      await fs.access(target)
+      throw Object.assign(new Error('A folder with that name already exists.'), { status: 409 })
+    } catch (error) {
+      if (error.status) throw error
+      if (error.code !== 'ENOENT') throw error
+    }
+    await fs.mkdir(path.dirname(target), { recursive: true })
+    await fs.rename(source, target)
+    const config = await readConfig()
+    const colors = config.folderColors && typeof config.folderColors === 'object' ? config.folderColors : {}
+    const movedColors = Object.entries(colors)
+      .filter(([folder]) => folder === fromFolder || folder.startsWith(`${fromFolder}/`))
+      .map(([folder, color]) => [`${toFolder}${folder.slice(fromFolder.length)}`, color])
+    config.folderColors = Object.fromEntries(Object.entries(colors)
+      .filter(([folder]) => folder !== fromFolder && !folder.startsWith(`${fromFolder}/`)))
+    movedColors.forEach(([folder, color]) => { config.folderColors[folder] = color })
+    await writeConfig(config)
+    return sendJson(response, 200, await getWorkspace())
+  }
+  if (request.method === 'DELETE' && pathname === '/api/folders') {
+    const folder = url.searchParams.get('path') || ''
+    const target = safeFolderPath(folder)
+    if (target === notesDir) throw Object.assign(new Error('The notes root cannot be deleted.'), { status: 400 })
+    try {
+      await fs.rmdir(target)
+    } catch (error) {
+      if (error.code === 'ENOTEMPTY' || error.code === 'EEXIST') throw Object.assign(new Error('Only empty folders can be deleted.'), { status: 409 })
+      throw error
+    }
+    const config = await readConfig()
+    const colors = config.folderColors && typeof config.folderColors === 'object' ? config.folderColors : {}
+    config.folderColors = Object.fromEntries(Object.entries(colors)
+      .filter(([name]) => name !== folder && !name.startsWith(`${folder}/`)))
+    await writeConfig(config)
+    return sendJson(response, 200, await getWorkspace())
+  }
+  return sendJson(response, 404, { error: 'API route not found.' })
+}
+
+async function serveProductionFile(request, response, url) {
+  const pathname = decodeURIComponent(url.pathname)
+  let target = path.resolve(distDir, `.${pathname}`)
+  if (target !== distDir && !target.startsWith(`${distDir}${path.sep}`)) {
+    response.writeHead(400).end('Invalid path')
+    return
+  }
+  try {
+    const stats = await fs.stat(target)
+    if (stats.isDirectory()) target = path.join(target, 'index.html')
+  } catch {
+    target = path.join(distDir, 'index.html')
+  }
+  const extension = path.extname(target)
+  const types = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.png': 'image/png', '.jpg': 'image/jpeg', '.ico': 'image/x-icon' }
+  response.writeHead(200, { 'Content-Type': `${types[extension] || 'application/octet-stream'}; charset=utf-8` })
+  response.end(await fs.readFile(target))
+}
+
+await initializeSpaces()
+await readConfig(legacyConfigFile)
+
+const httpServer = createServer(async (request, response) => {
+  try {
+    const url = new URL(request.url, 'http://localhost')
+    if (url.pathname.startsWith('/api/')) {
+      if (request.method === 'GET' && url.pathname === '/api/update') {
+        return sendJson(response, 200, await getUpdateStatus())
+      }
+      if (url.pathname === '/api/workspaces' || url.pathname.startsWith('/api/workspaces/')) {
+        await handleApi(request, response, url)
+        return
+      }
+      const spaceId = url.searchParams.get('space') || 'camping'
+      const paths = await workspacePaths(spaceId)
+      await workspaceStorage.run(paths, () => handleApi(request, response, url))
+      return
+    }
+    if (vite) {
+      vite.middlewares(request, response, () => response.writeHead(404).end('Not found'))
+      return
+    }
+    await serveProductionFile(request, response, url)
+  } catch (error) {
+    if (!response.headersSent) sendJson(response, error.status || 500, { error: error.message || 'Internal server error.' })
+    else response.end()
+  }
+})
+
+if (development) {
+  const { createServer: createViteServer } = await import('vite')
+  vite = await createViteServer({
+    appType: 'spa',
+    server: { middlewareMode: true, hmr: { server: httpServer } },
+  })
+}
+
+const port = Number(process.env.PORT || 5173)
+const host = process.env.HOST || '127.0.0.1'
+httpServer.listen(port, host, () => {
+  const address = httpServer.address()
+  const listeningPort = typeof address === 'object' && address ? address.port : port
+  console.log(`Crossvia ${development ? 'development' : 'production'} server: http://${host}:${listeningPort}`)
+})
+
+for (const signal of ['SIGINT', 'SIGTERM']) {
+  process.on(signal, async () => {
+    await vite?.close()
+    httpServer.close(() => process.exit(0))
+  })
+}

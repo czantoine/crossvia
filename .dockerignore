@@ -1,0 +1,14 @@
+node_modules
+.venv
+.git
+.vite
+dist
+site
+data
+logs
+*.local
+tests
+.github
+README.md
+CONTRIBUTING.md
+LICENSE
