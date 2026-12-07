@@ -48,17 +48,9 @@ The container listens on port `5173` and stores workspace files in `/data`. Keep
 
 To publish to Docker Hub, add `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN` to the repository's Actions secrets. The workflow publishes `<dockerhub-username>/crossvia` after tests and build checks pass.
 
-## Push the next Docker version
+## Automatic version releases
 
-After committing and pushing your changes to `main`, run this command from a clean working tree:
-
-```sh
-npm run tag:next
-```
-
-The command fetches existing tags, selects the next `vMAJOR.MINOR` value, creates an annotated Git tag, and pushes it to `origin`. The workflow publishes a Docker image and creates a GitHub Release with generated notes, both using that tag. With no existing version tag, it starts at `v0.1`; after `v0.9`, it advances to `v1.0`.
-
-This command does not modify `package.json`. It requires the current branch to be `main`, a clean working tree, and a local `main` that matches `origin/main`.
+Every push to `main` that passes the checks creates the next `vMAJOR.MINOR` tag. The workflow publishes Docker images tagged `latest`, `main`, and with that version, then creates a GitHub Release with generated notes. With no existing version tag, it starts at `v0.1`; after `v0.9`, it advances to `v1.0`. No application code change is required for a version release.
 
 ## Update an installation
 

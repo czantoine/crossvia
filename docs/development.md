@@ -41,7 +41,7 @@ mkdocs build --strict
 - **Tests and build** runs API tests, ESLint, and the production build on Node.js 16 and 20.
 - **Documentation checks** runs Markdown linting and `mkdocs build --strict` for pull requests and pushes to `main`.
 - **Deploy documentation to GitHub Pages** builds MkDocs and publishes the generated `site/` directory when documentation changes on `main`.
-- **Publish Docker image** runs tests, lint, and build before publishing on `main`, version tags beginning with `v`, or a manual run.
+- **Publish Docker image** runs tests, lint, and build on pushes to `main` and version tags. Each push to `main` creates the next version tag, publishes the matching Docker image, and creates a GitHub Release. A manual version tag publishes that same version too.
 
 For a fork, select **Settings → Pages → Build and deployment → Source → GitHub Actions**. The Pages site contains documentation only; the application needs its Node.js server and persistent storage.
 

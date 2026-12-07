@@ -29,8 +29,52 @@ jobs:
       - name: Build
         run: npm run build
 
-  publish:
+  version:
     needs: verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Create or reuse version tag
+        id: version
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            tag="$GITHUB_REF_NAME"
+          else
+            for attempt in 1 2 3 4 5; do
+              git fetch origin --tags
+              tag="$(git tag --points-at "$GITHUB_SHA" --list 'v[0-9]*' | sort -V | tail -n 1)"
+              if [[ -n "$tag" ]]; then
+                break
+              fi
+
+              export VERSION_TAGS="$(git tag --list 'v[0-9]*')"
+              tag="$(node --input-type=module -e 'import { nextVersionTag } from "./scripts/next-version-tag.js"; const tags = (process.env.VERSION_TAGS ?? "").split(/\r?\n/).filter(Boolean); console.log(nextVersionTag(tags))')"
+              git config user.name "github-actions[bot]"
+              git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+              git tag -a "$tag" -m "$tag"
+              if git push origin "$tag"; then
+                break
+              fi
+
+              git tag -d "$tag"
+              if [[ "$attempt" -eq 5 ]]; then
+                echo "Could not push version tag after 5 attempts." >&2
+                exit 1
+              fi
+            done
+          fi
+
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+  publish:
+    needs: [verify, version]
     runs-on: ubuntu-latest
     steps:
       - name: Check out repository
@@ -58,6 +102,7 @@ jobs:
             type=raw,value=latest,enable={{is_default_branch}}
             type=ref,event=branch
             type=ref,event=tag
+            type=raw,value=${{ needs.version.outputs.tag }}
       - name: Build and push image
         uses: docker/build-push-action@v6
         with:
@@ -66,13 +111,12 @@ jobs:
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           build-args: |
-            CROSSVIA_VERSION=${{ steps.version.outputs.value }}
+            CROSSVIA_VERSION=${{ needs.version.outputs.tag }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
   release:
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: verify
+    needs: [verify, version]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -80,5 +124,11 @@ jobs:
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.ref_name }}
-        run: gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --generate-notes
+          REPOSITORY: ${{ github.repository }}
+          TAG: ${{ needs.version.outputs.tag }}
+        run: |
+          if gh release view "$TAG" --repo "$REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $TAG already exists."
+          else
+            gh release create "$TAG" --repo "$REPOSITORY" --generate-notes
+          fi
