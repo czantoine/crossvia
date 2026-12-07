@@ -98,6 +98,43 @@ async function main() {
     assert.deepEqual(atelierResponse.body.projects, [])
   })
 
+  await runTest('persists and validates opening treasury and VAT rate', async () => {
+    const defaultWorkspace = await request('/api/workspace')
+    assert.equal(defaultWorkspace.body.settings.openingBalance, 0)
+    assert.equal(defaultWorkspace.body.settings.vatRate, 20)
+
+    const updateResponse = await request('/api/workspace', {
+      method: 'PUT',
+      body: { settings: { openingBalance: 12500.75, vatRate: 5.5 } },
+    })
+    assert.equal(updateResponse.status, 200)
+    const updatedWorkspace = await request('/api/workspace')
+    assert.equal(updatedWorkspace.body.settings.openingBalance, 12500.75)
+    assert.equal(updatedWorkspace.body.settings.vatRate, 5.5)
+
+    const invalidResponse = await request('/api/workspace', {
+      method: 'PUT',
+      body: { settings: { openingBalance: 'invalid' } },
+    })
+    assert.equal(invalidResponse.status, 400)
+
+    const invalidVatResponse = await request('/api/workspace', {
+      method: 'PUT',
+      body: { settings: { vatRate: 101 } },
+    })
+    assert.equal(invalidVatResponse.status, 400)
+
+    const createSpaceResponse = await request('/api/workspaces', {
+      method: 'POST',
+      body: { name: 'Fresh treasury space' },
+    })
+    assert.equal(createSpaceResponse.status, 201)
+    const newWorkspace = await request(`/api/workspace?space=${createSpaceResponse.body.id}`)
+    assert.equal(newWorkspace.body.settings.openingBalance, 0)
+    assert.equal(newWorkspace.body.settings.vatRate, 5.5)
+    await request(`/api/workspaces/${createSpaceResponse.body.id}`, { method: 'DELETE' })
+  })
+
   await runTest('can disable update checks without contacting GitHub', async () => {
     const versionResponse = await request('/api/version')
     assert.equal(versionResponse.status, 200)
@@ -217,13 +254,28 @@ async function main() {
     assert.match(response.body.error, /Invalid folder path/)
   })
 
-  await runTest('persists team roles, salaries, and linked notes in project data', async () => {
+  await runTest('persists team roles, salaries, linked notes, and investments in project data', async () => {
     const memberDetails = {
       role: 'Project lead',
       salaryAmount: 120000,
       salaryFrequency: 'annual',
       noteIds: ['note-1'],
     }
+    const investments = [{
+      id: 'investment-1',
+      label: 'Workstation',
+      amount: 3600,
+      usefulLifeMonths: 36,
+      startMonth: '2026-12',
+    }]
+    const liabilities = [{
+      id: 'liability-1',
+      label: 'Equipment loan',
+      balance: 12000,
+      monthlyPayment: 350,
+      annualRate: 4.5,
+      sourceNoteId: 'note-1',
+    }]
     const updateResponse = await request('/api/workspace', {
       method: 'PUT',
       body: {
@@ -235,6 +287,8 @@ async function main() {
           members: ['Avery'],
           memberDetails: [memberDetails],
           entries: [],
+          investments,
+          liabilities,
           tasks: [],
         }],
       },
@@ -242,6 +296,8 @@ async function main() {
     assert.equal(updateResponse.status, 200)
     const workspace = await request('/api/workspace')
     assert.deepEqual(workspace.body.projects[0].memberDetails[0], memberDetails)
+    assert.deepEqual(workspace.body.projects[0].investments, investments)
+    assert.deepEqual(workspace.body.projects[0].liabilities, liabilities)
   })
 }
 

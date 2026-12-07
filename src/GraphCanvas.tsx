@@ -106,6 +106,16 @@ function clamp(value: number, min: number, max: number) {
   return Math.min(max, Math.max(min, value))
 }
 
+function segmentsCross(firstStart: Point, firstEnd: Point, secondStart: Point, secondEnd: Point) {
+  const orientation = (start: Point, end: Point, point: Point) =>
+    (end.x - start.x) * (point.y - start.y) - (end.y - start.y) * (point.x - start.x)
+  const firstSideStart = orientation(firstStart, firstEnd, secondStart)
+  const firstSideEnd = orientation(firstStart, firstEnd, secondEnd)
+  const secondSideStart = orientation(secondStart, secondEnd, firstStart)
+  const secondSideEnd = orientation(secondStart, secondEnd, firstEnd)
+  return firstSideStart * firstSideEnd < 0 && secondSideStart * secondSideEnd < 0
+}
+
 function resolveNodeReference(reference: string, nodes: GraphNode[]) {
   const linkableNodes = nodes.filter((node) => node.kind !== 'folder')
   const rawTarget = reference.split('|')[0].split('#')[0].trim().replace(/\\/g, '/')
@@ -124,7 +134,7 @@ function resolveNodeReference(reference: string, nodes: GraphNode[]) {
 }
 
 function resolveFolderReference(reference: string, nodes: GraphNode[]) {
-  const rawTarget = reference.split('|')[0].split('#')[0].trim().replace(/\\/g, '/')
+  const rawTarget = reference.split('|')[0].split('#')[0].trim().replace(/^folder:/i, '').replace(/\\/g, '/')
   let target = rawTarget
   try {
     target = decodeURIComponent(rawTarget)
@@ -168,8 +178,10 @@ export default function GraphCanvas({
   const wheelHandlerRef = useRef<(event: globalThis.WheelEvent) => void>(() => undefined)
   const autoLayoutSignatureRef = useRef('')
   const autoLayoutCallbackRef = useRef<(onlyUnpositioned?: boolean, pinnedNode?: { id: string; point: Point }) => void>(() => undefined)
+  const layoutCheckCallbackRef = useRef<() => boolean>(() => false)
   const [pan, setPan] = useState<Point>({ x: 0, y: 0 })
   const [zoom, setZoom] = useState(1)
+  const [horizontalScale, setHorizontalScale] = useState(1)
   const [dragging, setDragging] = useState(false)
   const [positionOverrides, setPositionOverrides] = useState<Record<string, Point>>({})
   const [filter, setFilter] = useState('')
@@ -206,6 +218,21 @@ export default function GraphCanvas({
     const updateFullscreen = () => setFullscreen(document.fullscreenElement === canvasRef.current)
     document.addEventListener('fullscreenchange', updateFullscreen)
     return () => document.removeEventListener('fullscreenchange', updateFullscreen)
+  }, [])
+
+  useEffect(() => {
+    const svg = svgRef.current
+    if (!svg) return
+    const updateScale = () => {
+      const bounds = svg.getBoundingClientRect()
+      if (!bounds.height) return
+      const nextScale = Math.max(1, (bounds.width / bounds.height) / (width / height))
+      setHorizontalScale((current) => Math.abs(current - nextScale) < 0.01 ? current : nextScale)
+    }
+    const observer = new ResizeObserver(updateScale)
+    observer.observe(svg)
+    updateScale()
+    return () => observer.disconnect()
   }, [])
 
   useEffect(() => {
@@ -256,7 +283,10 @@ export default function GraphCanvas({
         return
       }
       const target = resolveFolderReference(title, nodes)
-      if (!target?.folderPath || !(source.folder === target.folderPath || source.folder.startsWith(`${target.folderPath}/`))) return
+      if (!target?.folderPath
+        || (!isRootFolderPath(source.folder)
+          && source.folder !== target.folderPath
+          && !source.folder.startsWith(`${target.folderPath}/`))) return
       folderReferenceLinks.set(`${source.id}->${target.id}`, { source, target })
     })
   })
@@ -281,8 +311,13 @@ export default function GraphCanvas({
       && (showOrphans || connectedIds.has(node.id))
   })
   const relevantFolderPaths = new Set<string>()
-  matchingNodes.filter((node) => node.kind !== 'team').forEach((node) => {
+  matchingNodes.filter((node) => node.kind !== 'team' && !isRootFolderPath(node.folder)).forEach((node) => {
     const segments = node.folder.split('/')
+    segments.forEach((_segment, index) => relevantFolderPaths.add(segments.slice(0, index + 1).join('/')))
+  })
+  folderReferenceLinks.forEach(({ source, target }) => {
+    if (!isRootFolderPath(source.folder) || !target.folderPath) return
+    const segments = target.folderPath.split('/')
     segments.forEach((_segment, index) => relevantFolderPaths.add(segments.slice(0, index + 1).join('/')))
   })
   const matchingFolderNodes = nodes.filter((node) => node.kind === 'folder'
@@ -314,6 +349,12 @@ export default function GraphCanvas({
   })
   const linkedFolderEdgeIds = new Set<string>()
   folderReferenceLinks.forEach(({ source, target }) => {
+    if (isRootFolderPath(source.folder)) {
+      const linkId = `reference:${source.id}->${target.id}`
+      folderEdges.push({ id: linkId, source: target, target: source })
+      linkedFolderEdgeIds.add(linkId)
+      return
+    }
     let currentPath = source.folder
     let childFolder = folderNodesByPath.get(currentPath)
     if (!childFolder) return
@@ -353,6 +394,21 @@ export default function GraphCanvas({
 
   const positionOf = (node: GraphNode) =>
     positionOverrides[node.id] ?? { x: node.x, y: node.y }
+  const graphXBounds = nodes.reduce((bounds, node) => {
+    const x = positionOf(node).x
+    return { min: Math.min(bounds.min, x), max: Math.max(bounds.max, x) }
+  }, { min: Number.POSITIVE_INFINITY, max: Number.NEGATIVE_INFINITY })
+  const graphViewWidth = width * horizontalScale
+  const graphScaleX = nodes.length > 1
+    ? clamp((graphViewWidth - 140) / Math.max(1, graphXBounds.max - graphXBounds.min), 0.75, 2.5)
+    : 1
+  const graphOffsetX = nodes.length
+    ? graphViewWidth / 2 - ((graphXBounds.min + graphXBounds.max) / 2) * graphScaleX
+    : 0
+  const displayPoint = (point: Point): Point => ({
+    x: graphOffsetX + point.x * graphScaleX,
+    y: point.y,
+  })
   const visibleIds = new Set(visibleNodes.map((node) => node.id))
   const edges = allEdges.filter((edge) => !noteFolderRouteLinks.has(edge.id) && visibleIds.has(edge.source.id) && visibleIds.has(edge.target.id))
   const visibleFolderEdges = folderEdges.filter((edge) => visibleIds.has(edge.source.id) && visibleIds.has(edge.target.id))
@@ -378,12 +434,20 @@ export default function GraphCanvas({
   const connectionScaleFor = (node: GraphNode) => 1 + Math.min(connectionCounts.get(node.id) ?? 0, 6) * 0.035
   const haloRadiusFor = (node: GraphNode) => (visibleNodes[0]?.id === node.id ? 34 : 27) * nodeScale * connectionScaleFor(node)
   const coreRadiusFor = (node: GraphNode) => (visibleNodes[0]?.id === node.id ? 10 : 7) * nodeScale * (1 + Math.min(connectionCounts.get(node.id) ?? 0, 6) * 0.02)
+  const titleLabelWidthFor = (node: GraphNode) => {
+    const title = node.title.length > 23 ? `${node.title.slice(0, 21)}…` : node.title
+    return Math.max(14, title.length * 8 * Math.sqrt(nodeScale))
+  }
+  const minimumNodeDistanceFor = (first: GraphNode, second: GraphNode) => Math.max(
+    haloRadiusFor(first) + haloRadiusFor(second) + 14,
+    (titleLabelWidthFor(first) + titleLabelWidthFor(second)) / (2 * graphScaleX) + 36,
+  )
   function findAvailablePoint(node: GraphNode, preferred: Point): Point | null {
     const isAvailable = (candidate: Point) => nodes.every((other) => {
       if (other.id === node.id) return true
       const otherPoint = positionOf(other)
       return Math.hypot(candidate.x - otherPoint.x, candidate.y - otherPoint.y)
-        >= haloRadiusFor(node) + haloRadiusFor(other) + 14
+        >= minimumNodeDistanceFor(node, other)
     })
     const bounded = {
       x: clamp(preferred.x, 35, width - 35),
@@ -483,6 +547,9 @@ export default function GraphCanvas({
       ...Array.from(folderReferenceLinks.values(), ({ source, target }) => ({ id: `reference:${source.id}->${target.id}`, source, target })),
     ]
     const activeEdges = forceEdges.filter((edge) => points.has(edge.source.id) && points.has(edge.target.id))
+    const crossingEdges = activeEdges.length > 180
+      ? activeEdges.filter((_edge, index) => index % Math.ceil(activeEdges.length / 180) === 0).slice(0, 180)
+      : activeEdges
     const animatedNodesById = new Map(animatedNodes.map((node) => [node.id, node]))
     const structuralEdgeIds = new Set(folderEdges.map((edge) => edge.id))
     for (let iteration = 0; iteration < 160; iteration += 1) {
@@ -496,7 +563,7 @@ export default function GraphCanvas({
           const dx = firstPoint.x - secondPoint.x || 0.01
           const dy = firstPoint.y - secondPoint.y || 0.01
           const distance = Math.hypot(dx, dy) || 1
-          const minimumDistance = haloRadiusFor(first) + haloRadiusFor(second) + 14
+          const minimumDistance = minimumNodeDistanceFor(first, second)
           const overlap = Math.max(0, minimumDistance - distance)
           const strength = forces.repulsion * 0.3 / distance + overlap * 0.035
           const firstForce = forcesById.get(first.id) as Point
@@ -525,6 +592,43 @@ export default function GraphCanvas({
         sourceForce.y += (dy / distance) * strength
         targetForce.x -= (dx / distance) * strength
         targetForce.y -= (dy / distance) * strength
+      }
+      if (iteration % 4 === 0) {
+        for (let left = 0; left < crossingEdges.length; left += 1) {
+          for (let right = left + 1; right < crossingEdges.length; right += 1) {
+            const first = crossingEdges[left]
+            const second = crossingEdges[right]
+            if ([first.source.id, first.target.id].some((id) => id === second.source.id || id === second.target.id)) continue
+            const firstStart = points.get(first.source.id) as Point
+            const firstEnd = points.get(first.target.id) as Point
+            const secondStart = points.get(second.source.id) as Point
+            const secondEnd = points.get(second.target.id) as Point
+            if (!segmentsCross(firstStart, firstEnd, secondStart, secondEnd)) continue
+
+            const signedDistance = (point: Point, lineStart: Point, lineEnd: Point) => {
+              const dx = lineEnd.x - lineStart.x
+              const dy = lineEnd.y - lineStart.y
+              const length = Math.hypot(dx, dy) || 1
+              return { value: (dx * (point.y - lineStart.y) - dy * (point.x - lineStart.x)) / length, normal: { x: -dy / length, y: dx / length } }
+            }
+            const firstStartSide = signedDistance(firstStart, secondStart, secondEnd)
+            const firstEndSide = signedDistance(firstEnd, secondStart, secondEnd)
+            const secondStartSide = signedDistance(secondStart, firstStart, firstEnd)
+            const secondEndSide = signedDistance(secondEnd, firstStart, firstEnd)
+            const candidates = [
+              { id: first.source.id, distance: firstStartSide.value, side: Math.sign(firstEndSide.value), normal: firstStartSide.normal },
+              { id: first.target.id, distance: firstEndSide.value, side: Math.sign(firstStartSide.value), normal: firstEndSide.normal },
+              { id: second.source.id, distance: secondStartSide.value, side: Math.sign(secondEndSide.value), normal: secondStartSide.normal },
+              { id: second.target.id, distance: secondEndSide.value, side: Math.sign(secondStartSide.value), normal: secondEndSide.normal },
+            ].filter((candidate) => !fixedNodeIds.has(candidate.id) && candidate.side !== 0)
+            const candidate = candidates.sort((a, b) => Math.abs(a.distance) - Math.abs(b.distance))[0]
+            if (!candidate) continue
+            const strength = Math.min(2.2, (Math.abs(candidate.distance) + 8) * 0.06)
+            const force = forcesById.get(candidate.id) as Point
+            force.x += candidate.normal.x * candidate.side * strength
+            force.y += candidate.normal.y * candidate.side * strength
+          }
+        }
       }
       for (const node of animatedNodes) {
         if (fixedNodeIds.has(node.id)) {
@@ -555,7 +659,7 @@ export default function GraphCanvas({
           const dx = firstPoint.x - secondPoint.x || 0.01
           const dy = firstPoint.y - secondPoint.y || 0.01
           const distance = Math.hypot(dx, dy) || 1
-          const overlap = haloRadiusFor(first) + haloRadiusFor(second) + 14 - distance
+          const overlap = minimumNodeDistanceFor(first, second) - distance
           if (overlap <= 0) continue
           const firstIsFixed = fixedNodeIds.has(first.id)
           const secondIsFixed = fixedNodeIds.has(second.id)
@@ -595,12 +699,26 @@ export default function GraphCanvas({
   }
 
   autoLayoutCallbackRef.current = animateGraph
+  layoutCheckCallbackRef.current = () => {
+    const hasTitleCollisions = nodes.some((first, index) => nodes.slice(index + 1).some((second) =>
+      Math.hypot(positionOf(first).x - positionOf(second).x, positionOf(first).y - positionOf(second).y)
+        < minimumNodeDistanceFor(first, second)))
+    if (hasTitleCollisions) return true
+    const layoutEdges = [...allEdges, ...folderEdges]
+    const checkedEdges = layoutEdges.length > 180
+      ? layoutEdges.filter((_edge, index) => index % Math.ceil(layoutEdges.length / 180) === 0).slice(0, 180)
+      : layoutEdges
+    return checkedEdges.some((first, index) => checkedEdges.slice(index + 1).some((second) => {
+      if ([first.source.id, first.target.id].some((id) => id === second.source.id || id === second.target.id)) return false
+      return segmentsCross(positionOf(first.source), positionOf(first.target), positionOf(second.source), positionOf(second.target))
+    }))
+  }
 
   useEffect(() => {
-    if (!graphNodeSignature || graphNodeSignature === autoLayoutSignatureRef.current
-      || nodes.length < 2 || !hasUnpositionedNodes) return
+    if (!graphNodeSignature || graphNodeSignature === autoLayoutSignatureRef.current || nodes.length < 2) return
+    const needsLayout = layoutCheckCallbackRef.current()
     autoLayoutSignatureRef.current = graphNodeSignature
-    autoLayoutCallbackRef.current(true)
+    if (hasUnpositionedNodes || needsLayout) autoLayoutCallbackRef.current(hasUnpositionedNodes)
   }, [graphNodeSignature, hasUnpositionedNodes, nodes.length])
 
   useEffect(() => {
@@ -667,7 +785,7 @@ export default function GraphCanvas({
     }
 
     const nextPoint = {
-      x: clamp(drag.origin.x + dx / zoom, 35, width - 35),
+      x: clamp(drag.origin.x + dx / (zoom * graphScaleX), 35, width - 35),
       y: clamp(drag.origin.y + dy / zoom, 35, height - 50),
     }
     const node = nodes.find((candidate) => candidate.id === drag.nodeId)
@@ -691,7 +809,7 @@ export default function GraphCanvas({
     }
   }
 
-  function zoomAt(factor: number, point: Point = { x: width / 2, y: height / 2 }) {
+  function zoomAt(factor: number, point: Point = { x: graphViewWidth / 2, y: height / 2 }) {
     const nextZoom = clamp(zoom * factor, 0.45, 2.5)
     const ratio = nextZoom / zoom
     setPan((current) => ({
@@ -836,7 +954,7 @@ export default function GraphCanvas({
           <svg
           ref={svgRef}
           className={`graph-svg ${dragging ? 'is-dragging' : ''}`}
-          viewBox={`0 0 ${width} ${height}`}
+          viewBox={`0 0 ${width * horizontalScale} ${height}`}
           role="img"
           aria-label={labels.graphDescription}
           onPointerDown={beginPan}
@@ -852,8 +970,8 @@ export default function GraphCanvas({
               <path d="M 0 0 L 10 5 L 0 10 z" className="graph-arrowhead" />
             </marker>
             {edges.map((edge, index) => {
-              const sourcePoint = positionOf(edge.source)
-              const targetPoint = positionOf(edge.target)
+              const sourcePoint = displayPoint(positionOf(edge.source))
+              const targetPoint = displayPoint(positionOf(edge.target))
               return (
                 <linearGradient key={edge.id} id={`graph-link-${index}`} gradientUnits="userSpaceOnUse" x1={sourcePoint.x} y1={sourcePoint.y} x2={targetPoint.x} y2={targetPoint.y}>
                             <stop offset="0%" stopColor={edge.source.color} />
@@ -862,11 +980,11 @@ export default function GraphCanvas({
               )
             })}
           </defs>
-          <rect width={width} height={height} fill="url(#graph-grid)" />
+          <rect width={width * horizontalScale} height={height} fill="url(#graph-grid)" />
           <g transform={`translate(${pan.x} ${pan.y}) scale(${zoom})`}>
             {edges.map((edge, index) => {
-              const source = positionOf(edge.source)
-              const target = positionOf(edge.target)
+              const source = displayPoint(positionOf(edge.source))
+              const target = displayPoint(positionOf(edge.target))
               const distance = Math.hypot(target.x - source.x, target.y - source.y) || 1
               const targetRadius = haloRadiusFor(edge.target)
               const sourceRadius = haloRadiusFor(edge.source)
@@ -892,8 +1010,8 @@ export default function GraphCanvas({
             {visibleFolderEdges.map((edge, index) => {
               const edgeStart = folderDirection === 'root' ? edge.target : edge.source
               const edgeEnd = folderDirection === 'root' ? edge.source : edge.target
-              const source = positionOf(edgeStart)
-              const target = positionOf(edgeEnd)
+              const source = displayPoint(positionOf(edgeStart))
+              const target = displayPoint(positionOf(edgeEnd))
               const distance = Math.hypot(target.x - source.x, target.y - source.y) || 1
               const directionX = (target.x - source.x) / distance
               const directionY = (target.y - source.y) / distance
@@ -922,11 +1040,12 @@ export default function GraphCanvas({
               )
             })}
             {visibleNodes.map((node) => {
-              const point = positionOf(node)
+              const point = displayPoint(positionOf(node))
               const color = groupColorFor(node) ?? node.color
               const haloRadius = haloRadiusFor(node)
               const coreRadius = coreRadiusFor(node)
-              const labelOpacity = clamp(1 - Math.max(0, textFade - zoom * 2) * 0.3, 0.15, 1)
+              const crowdingFade = Math.max(0, (visibleNodes.length - 50) / (180 * zoom))
+              const labelOpacity = clamp(1 - Math.max(0, textFade - zoom * 2) * 0.3 - crowdingFade, 0.12, 1)
               return (
                 <g
                   key={node.id}
@@ -954,7 +1073,9 @@ export default function GraphCanvas({
                     ? <rect className="graph-node-core" x={-coreRadius} y={-coreRadius} width={coreRadius * 2} height={coreRadius * 2} rx="3" style={{ fill: color }} />
                     : <circle className="graph-node-core" cx="0" cy="0" r={coreRadius} style={{ fill: color }} />}
                   <text className="graph-node-label" x="0" y={haloRadius + 14} style={{ opacity: labelOpacity, fontSize: `${12 * Math.sqrt(nodeScale)}px` }}>{node.title.length > 23 ? `${node.title.slice(0, 21)}…` : node.title}</text>
-                  <text className="graph-node-folder" x="0" y={haloRadius + 31} style={{ opacity: labelOpacity }}>{node.folder}</text>
+                    {(node.kind === 'team' || node.kind === 'folder' || isRootFolderPath(node.folder)) && (
+                      <text className="graph-node-folder" x="0" y={haloRadius + 31} style={{ opacity: labelOpacity }}>{node.folder}</text>
+                    )}
                 </g>
               )
             })}

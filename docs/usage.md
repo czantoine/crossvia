@@ -23,6 +23,8 @@ Type `[[` in the Markdown editor to open note suggestions. Continue typing to fi
 
 The target can be a note title or its path relative to the notes folder. A `.md` extension is optional. The text after `|` is the displayed label. Use a path when two notes have the same title. A link appears in the preview and in the note's **Connections** list when its target exists in the current workspace. Links do not cross workspaces.
 
+To link a folder from a root note, use `[[folder:Folder name]]` or a path such as `[[folder:Projects/Research]]`. The folder appears connected to the note in **Graph**. Clicking the link in the preview opens the first note in that folder.
+
 Regular Markdown links work too:
 
 ```markdown
@@ -41,16 +43,27 @@ The mention is clickable in the preview and connects the note to that project te
 
 ## Projects and finances
 
-Create a project from **Projects**, or convert the current note with **Create project from this note**. A project has a name, description, status, linked pages, tasks, team members, and financial entries. Link existing notes from the project's **Linked pages** section; linked notes remain editable as ordinary notes. You can add and check off tasks, set team roles and salaries, and choose a currency in workspace settings.
+Create a project from **Projects**, or convert the current note with **Create project from this note**. A project has a name, description, status, linked pages, tasks, team members, and financial entries. Link existing notes from the project's **Linked pages** section; linked notes remain editable as ordinary notes. You can add and check off tasks, set team roles and salaries, and choose a currency in workspace settings. Edit a team member to add one planned bonus and its payout month; the payment is counted once in that month and shown separately in the project ledger and Budget.
 
 You can add project costs and revenue in the project form, or write finance commands in a linked note. Each command must be on its own line:
 
 ```text
-/depense Hébergement | 24 | mensuel
-/revenu Atelier | 500 | ponctuel
+/depense 24,50 mensuel Hébergement
+/revenu 500 ponctuel Atelier
+/revenu Tennis 100 | mensuel | Tennis
+/investissement 1200 24 Ordinateur
+/dette 12000 350 Prêt équipement
 ```
 
-In English, use `/expense` and `/revenue`; frequencies can be `one-time`, `monthly`, or `annual` (or `ponctuel`, `mensuel`, `annuel`). The editor suggests commands after you type `/`. Entries parsed from a linked note appear in the project's ledger and stay in sync when you edit that note. Monthly amounts are projected across 12 months; annual and one-time amounts count once. Team salaries are included in projected costs.
+In English, use `/expense`, `/revenue`, `/investment`, and `/debt`. For expenses and revenue, write `amount [frequency] label`; frequency can be `mensuel`/`monthly`, `annuel`/`annual`, or `ponctuel`/`one-time`, and defaults to one-time. Investment commands use `amount useful-life-in-months name` and start this month. Debt commands use `balance monthly-payment name`; use the form to set an interest rate. The editor suggests commands after you type `/`.
+
+Use **Add financial command** beside the Markdown editor to build any of these four commands without typing the syntax. Choose the type and project; the form shows the relevant frequency, investment duration/start month, or debt payment/rate fields. Choosing **Create project from this note** creates and links a project for the command.
+
+You can also put the label before the amount, as in `/revenu Tennis 100 | mensuel | Tennis`. The earlier pipe-separated format remains supported, including optional project and interest-rate fields, so existing notes continue to work. A converted note imports its finance commands into the new project; otherwise, link the note to a project. Linked note commands are reloaded into their project when the workspace opens and stay in sync when you edit the note.
+
+Open **Budget** for a workspace-wide forecast with a duration you choose in months or years (up to 10 years) and a graph interval of daily or monthly. Set **Opening treasury** to the cash available at the start of the forecast; it is saved per workspace and defaults to zero. The projected closing treasury is the opening amount plus forecast net cash movement for the selected period and filters. Monthly and annual recurring amounts are spread across the forecast; one-time amounts count on the first forecast day. Daily mode starts today and spreads recurring amounts evenly over each calendar month; it is an accrual estimate, not the exact date money leaves or enters the account. Month-based events such as investment purchases and employee bonuses are placed on the first day of their scheduled month because their day is not recorded. Straight-line amortization is shown separately and is not added to cash spending. Filter by project, folder or subfolder, source note, category, HT/TTC display, and duration; filters update totals, chart, project comparison, and register. The chart labels dates and the forecast range, shows period cash-flow values on the left axis and cumulative values on the right, and displays exact values when hovering over or focusing a period. Longer horizons scroll horizontally. The cumulative line starts at the opening treasury.
+
+Amounts already stored are treated as HT. Set the workspace VAT rate in Budget (20% by default) and choose HT or TTC to recalculate taxable revenues, expenses, and assets. When using **Add financial command**, choose whether an entered revenue, expense, or investment amount is HT or TTC; TTC input is converted to HT before it is saved. Payroll, bonuses, debt balances, and repayments are not VAT-adjusted. This is a planning estimate: VAT exemptions, recoverable input VAT, and VAT settlement dates are not modeled. Salaries use the entered monthly or annual gross amount; employer taxes and benefits are not estimated because they depend on country and contract. The register links each item back to its source note and project. Net assets are calculated as asset book value minus outstanding liabilities.
 
 ## Explore the graph and settings
 

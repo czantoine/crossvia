@@ -26,7 +26,7 @@ let vite
 const starterConfig = {
   schemaVersion: 1,
   workspaceName: 'My workspace',
-  settings: { locale: 'en', theme: 'light', currency: 'USD' },
+  settings: { locale: 'en', theme: 'light', currency: 'USD', openingBalance: 0, vatRate: 20 },
   folderColors: {},
   graphPositions: {},
   projects: [],
@@ -510,7 +510,7 @@ async function createWorkspaceSpace(data) {
   const currentConfig = await readConfig(activePaths().configFile)
   const paths = { notesDir: path.join(spacesDir, id, 'notes'), configFile: path.join(spacesDir, id, 'workspace.json') }
   await fs.mkdir(paths.notesDir, { recursive: true })
-  await writeConfig(emptySpaceConfig(name, icon, currentConfig.settings), paths.configFile)
+  await writeConfig(emptySpaceConfig(name, icon, { ...currentConfig.settings, openingBalance: 0 }), paths.configFile)
   registry.spaces.push({ id })
   await writeSpaceRegistry(registry)
   return { id, name, icon }
@@ -563,11 +563,24 @@ async function handleApi(request, response, url) {
       config.graphPositions = Object.fromEntries(entries)
     }
     if (body.settings && typeof body.settings === 'object') {
-      const { locale, theme, currency } = body.settings
+      const { locale, theme, currency, openingBalance, vatRate } = body.settings
       if (locale !== undefined && !['en', 'fr'].includes(locale)) throw Object.assign(new Error('Unsupported workspace language.'), { status: 400 })
       if (theme !== undefined && !['light', 'dark'].includes(theme)) throw Object.assign(new Error('Unsupported color theme.'), { status: 400 })
       if (currency !== undefined && !['USD', 'EUR', 'CAD', 'GBP'].includes(currency)) throw Object.assign(new Error('Unsupported currency.'), { status: 400 })
-      config.settings = { ...config.settings, ...(locale ? { locale } : {}), ...(theme ? { theme } : {}), ...(currency ? { currency } : {}) }
+      if (openingBalance !== undefined && (typeof openingBalance !== 'number' || !Number.isFinite(openingBalance) || Math.abs(openingBalance) > 1e12)) {
+        throw Object.assign(new Error('Invalid opening treasury balance.'), { status: 400 })
+      }
+      if (vatRate !== undefined && (typeof vatRate !== 'number' || !Number.isFinite(vatRate) || vatRate < 0 || vatRate > 100)) {
+        throw Object.assign(new Error('Invalid VAT rate.'), { status: 400 })
+      }
+      config.settings = {
+        ...config.settings,
+        ...(locale ? { locale } : {}),
+        ...(theme ? { theme } : {}),
+        ...(currency ? { currency } : {}),
+        ...(openingBalance === undefined ? {} : { openingBalance }),
+        ...(vatRate === undefined ? {} : { vatRate }),
+      }
     }
     if (typeof body.workspaceName === 'string') config.workspaceName = body.workspaceName.trim().slice(0, 100) || starterConfig.workspaceName
     if (typeof body.workspaceIcon === 'string') {

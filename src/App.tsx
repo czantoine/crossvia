@@ -1,5 +1,6 @@
 import GraphCanvas from './GraphCanvas'
 import {
+  Fragment,
   useEffect,
   useRef,
   useState,
@@ -33,6 +34,7 @@ import {
   Plus,
   RotateCcw,
   Search,
+  SlidersHorizontal,
   Sun,
   Tag,
   Trash2,
@@ -44,7 +46,10 @@ import {
 import "./App.css";
 
 type Locale = "en" | "fr";
-type View = "notes" | "projects" | "graph" | "statistics";
+type View = "notes" | "projects" | "graph" | "statistics" | "budget";
+type BudgetHorizonUnit = "month" | "year";
+type BudgetGranularity = "day" | "month";
+type BudgetTaxMode = "ht" | "ttc";
 type Theme = "light" | "dark";
 type Space = { id: string; name: string; icon: string };
 type Note = {
@@ -64,11 +69,35 @@ type Entry = {
   frequency?: "one-time" | "monthly" | "annual";
   sourceNoteId?: string;
 };
+type ParsedEntry = Entry & { projectName?: string };
+type NoteFinanceKind = "expense" | "revenue" | "investment" | "debt";
+type Investment = {
+  id: string;
+  label: string;
+  amount: number;
+  usefulLifeMonths: number;
+  startMonth: string;
+  sourceNoteId?: string;
+  projectName?: string;
+};
+type Liability = {
+  id: string;
+  label: string;
+  balance: number;
+  monthlyPayment: number;
+  annualRate?: number;
+  sourceNoteId?: string;
+  linkedNoteId?: string;
+};
+type ParsedLiability = Liability & { projectName?: string };
+type BudgetCategory = "revenue" | "expense" | "salary" | "bonus" | "asset" | "liability";
 type Task = { id: string; text: string; done: boolean };
 type MemberDetails = {
   role: string;
   salaryAmount: number;
   salaryFrequency: "monthly" | "annual";
+  bonusAmount: number;
+  bonusMonth: string;
   noteIds: string[];
   color: string;
 };
@@ -77,10 +106,12 @@ type MemberEditDraft = {
   role: string;
   salaryAmount: string;
   salaryFrequency: "monthly" | "annual";
+  bonusAmount: string;
+  bonusMonth: string;
   noteIds: string[];
   color: string;
 };
-type CompletionItem = { id: string; label: string; detail: string; value: string; search?: string };
+type CompletionItem = { id: string; label: string; detail: string; value: string; search?: string; kind?: "folder" };
 type CompletionState = { kind: "person" | "note" | "finance"; query: string; start: number; selectedIndex: number };
 type GraphPoint = { x: number; y: number };
 type Project = {
@@ -91,6 +122,8 @@ type Project = {
   members: string[];
   memberDetails?: MemberDetails[];
   entries: Entry[];
+  investments?: Investment[];
+  liabilities?: Liability[];
   tasks: Task[];
   icon?: string;
   noteIds?: string[];
@@ -111,7 +144,7 @@ type Workspace = {
   graphPositions: Record<string, GraphPoint>;
   workspaceName: string;
   workspaceIcon?: string;
-  settings: { locale: Locale; theme: Theme; currency: string };
+  settings: { locale: Locale; theme: Theme; currency: string; openingBalance: number; vatRate: number };
 };
 type UpdateStatus = {
   enabled: boolean;
@@ -159,12 +192,19 @@ function resolveNoteLink(target: string, notes: Note[]) {
     ?? notes.find((note) => note.title.toLocaleLowerCase() === basename);
 }
 
+function resolveFolderLink(target: string, folders: string[]) {
+  const normalized = normalizedLinkTarget(target).replace(/^folder:/i, "").replace(/\/+$/, "");
+  const basename = normalized.split("/").pop()?.replace(/[-_]+/g, " ") ?? normalized;
+  return folders.find((folder) => folder.toLocaleLowerCase() === normalized)
+    ?? folders.find((folder) => folder.toLocaleLowerCase() === basename);
+}
+
 const starter: Workspace = {
   workspaceName: "My workspace",
   folders: [],
   folderColors: {},
   graphPositions: {},
-  settings: { locale: "en", theme: "light", currency: "USD" },
+  settings: { locale: "en", theme: "light", currency: "USD", openingBalance: 0, vatRate: 20 },
   notes: [],
   projects: [],
 };
@@ -175,6 +215,7 @@ const words = {
     projects: "Projects",
     graph: "Graph",
     statistics: "Statistics",
+    budget: "Budget",
     search: "Search notes...",
     yourNotes: "YOUR NOTES",
     projectPages: "PROJECT PAGES",
@@ -198,6 +239,8 @@ const words = {
       memberRole: "Role",
       salaryAmount: "Salary",
       salaryFrequency: "Salary frequency",
+      bonusAmount: "Planned bonus",
+      bonusMonth: "Bonus payout month",
       teamSalary: "Team salary",
     finances: "Finances",
     projectedRevenue: "Projected revenue",
@@ -219,7 +262,18 @@ const words = {
     financeExpense: "Add an expense",
     financeRevenue: "Add revenue",
     financeCommands: "Budget commands",
-    financeSyntax: "label | amount | one-time / monthly / annual",
+    financeCommandButton: "Add financial command",
+    financeCommandType: "Command type",
+    financeCommandLabel: "Description",
+    financeCommandSubmit: "Insert command",
+    financeSyntax: "amount [monthly/annual/one-time] label",
+    financeInvestment: "Add an investment",
+    financeInvestmentSyntax: "amount months name · montant mois nom",
+    financeLiability: "Add a liability",
+    financeLiabilitySyntax: "balance monthly payment name · solde mensualité nom",
+    financeProjectHint: "Link this note to a project, or convert it into one first.",
+    investmentCommandButton: "Add investment from note",
+    investmentCreateProject: "Create a project from this note",
     editInNote: "Edit in source note",
     taggedPeople: "Tagged people",
     projectPlaceholder: "Project name",
@@ -245,6 +299,8 @@ const words = {
     unlinkNote: "Unlink note",
     hideMenu: "Close navigation",
     showMenu: "Open navigation",
+    collapseNavigation: "Collapse workspace header",
+    expandNavigation: "Expand workspace header",
     light: "Light mode",
     dark: "Dark mode",
     language: "Language",
@@ -282,10 +338,88 @@ const words = {
     statisticsTopConnected: "Most connected notes",
     statisticsFolderBreakdown: "Folder activity",
     statisticsNoConnected: "No linked notes yet",
+    statisticsOpenGraph: "Open graph",
     statisticsNoFolders: "No folders yet",
     statisticsNoteSingular: "note",
     statisticsLinkSingular: "link",
     statisticsLinks: "links",
+    budgetEyebrow: "WORKSPACE CASH FLOW",
+    budgetSubtitle: "A forecast of planned income and spending across your projects.",
+    budgetRevenue: "Projected revenue",
+    budgetSpending: "Projected spending",
+    budgetNet: "Net forecast",
+    budgetProjects: "Projects with budgets",
+    budgetMonthly: "Monthly cash flow",
+    budgetMonthlyNote: "One-time amounts appear in month 1; asset purchases appear in their start month. Amortization is shown separately. The cumulative line starts with opening treasury.",
+    budgetFilterCategory: "Category",
+    budgetFilterFolder: "Folder or subfolder",
+    budgetFilterNote: "Source note",
+    budgetAllFolders: "All folders",
+    budgetAllNotes: "All notes",
+    budgetTaxMode: "Tax display",
+    budgetTaxRate: "VAT rate (%)",
+    budgetTaxBasis: "Amount entered as",
+    budgetHt: "HT",
+    budgetTtc: "TTC",
+    budgetTaxNote: "TTC estimates apply the configured rate to revenue, expenses, and assets; payroll and debt are unchanged.",
+    budgetHorizon: "Forecast period",
+    budgetUnit: "Unit",
+    budgetGranularity: "Chart interval",
+    budgetDailyOption: "Daily",
+    budgetMonthsUnit: "Months",
+    budgetYears: "Years",
+    budgetDaily: "Daily cash flow",
+    budgetDailyNote: "Recurring amounts are spread evenly over each calendar month; one-time items appear on the first forecast day.",
+    budgetFlowAxis: "Cash flow per period",
+    budgetChartHoverHint: "Hover over or focus a period to inspect its values.",
+    budgetCumulativeNet: "Cumulative net",
+    budgetRevenueSeries: "Revenue",
+    budgetSpendingSeries: "Spending",
+    budgetAmortization: "Amortization",
+    budgetByProject: "Budget by project",
+    budgetNoProjects: "Create a project and add budget lines to see your forecast.",
+    budgetNoBudget: "No budget lines yet",
+      budgetFilterProject: "All projects",
+      budgetFilterType: "All categories",
+      budgetRegister: "Financial register",
+      budgetPayroll: "Payroll",
+      budgetOpeningBalance: "Opening treasury",
+      budgetClosingBalance: "Projected closing treasury",
+      budgetTreasuryNote: "Opening cash plus forecast movements for the selected period and filters.",
+      budgetBonus: "Bonus",
+      budgetAssets: "Assets",
+      budgetLiabilities: "Liabilities",
+      budgetNetAssets: "Net assets",
+      budgetDebtPayment: "Monthly payment",
+      budgetDebtRate: "Annual rate (%)",
+      budgetAddDebt: "Add liability",
+      budgetEditDebt: "Update liability",
+      budgetDebtName: "Liability name",
+      budgetDebtBalance: "Outstanding balance",
+      budgetLinkNote: "Linked note (optional)",
+      budgetNoRows: "No financial items match these filters.",
+      budgetOpenSource: "Open source note",
+      budgetRevenueCategory: "Income",
+      budgetExpenseCategory: "Expense",
+      budgetSalaryCategory: "Salary",
+      budgetAssetCategory: "Asset",
+      budgetLiabilityCategory: "Liability",
+      budgetBonusCategory: "Bonus",
+    initialInvestment: "Initial investment",
+    investmentLabel: "Asset or investment name",
+    investmentAmount: "Initial amount",
+    usefulLife: "Useful life (months)",
+    investmentStart: "Start month",
+    addInvestment: "Add investment",
+    investments: "Investments",
+    investmentProject: "Project",
+    monthlyAmortization: "Monthly amortization",
+    remainingValue: "Remaining value",
+    amortizedValue: "Amortized",
+    investmentTotal: "Capital invested",
+    noInvestments: "No investments added yet",
+    investmentNote: "Straight-line amortization starts in the selected month; the chart separates depreciation from operating expenses.",
+    removeInvestment: "Remove investment",
     folderDirection: "Folder link direction",
     towardRoot: "Toward root",
     towardNotes: "Toward notes",
@@ -370,6 +504,7 @@ const words = {
     projects: "Projets",
     graph: "Graphe",
     statistics: "Statistiques",
+    budget: "Budget",
     search: "Rechercher des notes...",
     yourNotes: "VOS NOTES",
     projectPages: "PAGES DU PROJET",
@@ -393,6 +528,8 @@ const words = {
       memberRole: "Rôle",
       salaryAmount: "Salaire",
       salaryFrequency: "Période du salaire",
+      bonusAmount: "Montant de la prime",
+      bonusMonth: "Mois de versement",
       teamSalary: "Salaires de l’équipe",
     finances: "Finances",
     projectedRevenue: "Revenus prévus",
@@ -414,7 +551,18 @@ const words = {
     financeExpense: "Ajouter une dépense",
     financeRevenue: "Ajouter un revenu",
     financeCommands: "Commandes financières",
-    financeSyntax: "libellé | montant | ponctuel / mensuel / annuel",
+    financeCommandButton: "Ajouter une commande financière",
+    financeCommandType: "Type de commande",
+    financeCommandLabel: "Libellé",
+    financeCommandSubmit: "Insérer la commande",
+    financeSyntax: "montant [mensuel/annuel/ponctuel] libellé",
+    financeInvestment: "Ajouter un investissement",
+    financeInvestmentSyntax: "montant mois nom · amount months name",
+    financeLiability: "Ajouter une dette",
+    financeLiabilitySyntax: "solde mensualité nom · balance monthly payment name",
+    financeProjectHint: "Liez cette note à un projet ou convertissez-la d’abord en projet.",
+    investmentCommandButton: "Ajouter un investissement depuis cette note",
+    investmentCreateProject: "Créer un projet depuis cette note",
     editInNote: "Modifier dans la note source",
     taggedPeople: "Personnes mentionnées",
     projectPlaceholder: "Nom du projet",
@@ -440,6 +588,8 @@ const words = {
     unlinkNote: "Délier la note",
     hideMenu: "Fermer la navigation",
     showMenu: "Ouvrir la navigation",
+    collapseNavigation: "Réduire l’en-tête",
+    expandNavigation: "Développer l’en-tête",
     light: "Mode clair",
     dark: "Mode sombre",
     language: "Langue",
@@ -477,10 +627,88 @@ const words = {
     statisticsTopConnected: "Notes les plus liées",
     statisticsFolderBreakdown: "Activité des dossiers",
     statisticsNoConnected: "Aucun lien entre notes",
+    statisticsOpenGraph: "Ouvrir le graphe",
     statisticsNoFolders: "Aucun dossier",
     statisticsNoteSingular: "note",
     statisticsLinkSingular: "lien",
     statisticsLinks: "liens",
+    budgetEyebrow: "FLUX DE TRÉSORERIE DE L’ESPACE",
+    budgetSubtitle: "Prévision des revenus et dépenses de vos projets.",
+    budgetRevenue: "Revenus prévus",
+    budgetSpending: "Dépenses prévues",
+    budgetNet: "Prévision nette",
+    budgetProjects: "Projets budgétés",
+    budgetMonthly: "Flux mensuel",
+    budgetMonthlyNote: "Les montants ponctuels sont comptés au premier mois; les achats d’actifs au mois choisi. L’amortissement est affiché à part. La courbe cumulée part de la trésorerie initiale.",
+    budgetFilterCategory: "Catégorie",
+    budgetFilterFolder: "Dossier ou sous-dossier",
+    budgetFilterNote: "Note source",
+    budgetAllFolders: "Tous les dossiers",
+    budgetAllNotes: "Toutes les notes",
+    budgetTaxMode: "Affichage TVA",
+    budgetTaxRate: "Taux de TVA (%)",
+    budgetTaxBasis: "Montant saisi en",
+    budgetHt: "HT",
+    budgetTtc: "TTC",
+    budgetTaxNote: "Le TTC estimé applique le taux choisi aux revenus, dépenses et actifs; salaires et dettes restent inchangés.",
+    budgetHorizon: "Période de prévision",
+    budgetUnit: "Unité",
+    budgetGranularity: "Détail du graphique",
+    budgetDailyOption: "Par jour",
+    budgetMonthsUnit: "Mois",
+    budgetYears: "Années",
+    budgetDaily: "Flux quotidien",
+    budgetDailyNote: "Les montants récurrents sont répartis sur les jours du mois; les éléments ponctuels sont comptés le premier jour de la période.",
+    budgetFlowAxis: "Flux par période",
+    budgetChartHoverHint: "Survolez une période ou placez-y le focus pour voir ses valeurs.",
+    budgetCumulativeNet: "Net cumulé",
+    budgetRevenueSeries: "Revenus",
+    budgetSpendingSeries: "Dépenses",
+    budgetAmortization: "Amortissement",
+    budgetByProject: "Budget par projet",
+    budgetNoProjects: "Créez un projet et ajoutez des lignes budgétaires pour afficher vos prévisions.",
+    budgetNoBudget: "Aucune ligne budgétaire pour le moment",
+      budgetFilterProject: "Tous les projets",
+      budgetFilterType: "Toutes les catégories",
+      budgetRegister: "Registre financier",
+      budgetPayroll: "Salaires",
+      budgetOpeningBalance: "Trésorerie de départ",
+      budgetClosingBalance: "Trésorerie prévue en fin de période",
+      budgetTreasuryNote: "Solde de départ plus les flux prévus sur la période et selon les filtres choisis.",
+      budgetBonus: "Prime",
+      budgetAssets: "Actifs",
+      budgetLiabilities: "Passifs et dettes",
+      budgetNetAssets: "Actif net",
+      budgetDebtPayment: "Mensualité",
+      budgetDebtRate: "Taux annuel (%)",
+      budgetAddDebt: "Ajouter une dette",
+      budgetEditDebt: "Modifier la dette",
+      budgetDebtName: "Nom de la dette",
+      budgetDebtBalance: "Solde restant dû",
+      budgetLinkNote: "Note liée (facultatif)",
+      budgetNoRows: "Aucune donnée financière ne correspond à ces filtres.",
+      budgetOpenSource: "Ouvrir la note source",
+      budgetRevenueCategory: "Revenu",
+      budgetExpenseCategory: "Dépense",
+      budgetSalaryCategory: "Salaire",
+      budgetAssetCategory: "Actif",
+      budgetLiabilityCategory: "Passif",
+      budgetBonusCategory: "Prime",
+    initialInvestment: "Investissement initial",
+    investmentLabel: "Nom de l’actif ou de l’investissement",
+    investmentAmount: "Montant initial",
+    usefulLife: "Durée d’utilité (mois)",
+    investmentStart: "Mois de départ",
+    addInvestment: "Ajouter l’investissement",
+    investments: "Investissements",
+    investmentProject: "Projet",
+    monthlyAmortization: "Amortissement mensuel",
+    remainingValue: "Valeur restante",
+    amortizedValue: "Amorti",
+    investmentTotal: "Capital investi",
+    noInvestments: "Aucun investissement pour le moment",
+    investmentNote: "L’amortissement linéaire commence au mois choisi; le graphique distingue l’amortissement des dépenses courantes.",
+    removeInvestment: "Supprimer l’investissement",
     folderDirection: "Sens des liens de dossier",
     towardRoot: "Vers la racine",
     towardNotes: "Vers les notes",
@@ -581,11 +809,37 @@ function projectTotal(entries: Entry[], kind: Entry["kind"]) {
     );
 }
 
+function normalizedMonthlyAmount(amount: number, frequency?: Entry["frequency"]) {
+  if (frequency === "monthly") return amount;
+  if (frequency === "annual") return amount / 12;
+  return 0;
+}
+
+function parseFinanceAmount(value: string) {
+  const amountText = value.trim().replace(/\s/g, "");
+  const normalizedAmount = amountText.includes(",") && amountText.includes(".")
+    ? amountText.lastIndexOf(",") > amountText.lastIndexOf(".")
+      ? amountText.replace(/\./g, "").replace(",", ".")
+      : amountText.replace(/,/g, "")
+    : amountText.replace(",", ".");
+  return Number(normalizedAmount);
+}
+
+function parseFinanceFrequency(value: string): Entry["frequency"] | null {
+  const frequency = value.trim().toLocaleLowerCase();
+  if (["monthly", "mensuel", "mensuelle"].includes(frequency)) return "monthly";
+  if (["annual", "annuel", "annuelle", "yearly"].includes(frequency)) return "annual";
+  if (["one-time", "one time", "once", "ponctuel", "ponctuelle", "unique"].includes(frequency)) return "one-time";
+  return null;
+}
+
 function defaultMemberDetails(index: number): MemberDetails {
   return {
     role: index === 0 ? "Project lead" : "Contributor",
     salaryAmount: 0,
     salaryFrequency: "annual",
+    bonusAmount: 0,
+    bonusMonth: "",
     noteIds: [],
     color: noteColorOptions[index % noteColorOptions.length].value,
   };
@@ -600,21 +854,65 @@ function normalizeProject(project: Project): Project {
   return {
     ...project,
     members,
+    investments: Array.isArray(project.investments)
+      ? project.investments.filter((investment) => investment
+        && typeof investment.id === "string"
+        && typeof investment.label === "string"
+        && Number.isFinite(investment.amount)
+        && investment.amount > 0
+        && Number.isInteger(investment.usefulLifeMonths)
+        && investment.usefulLifeMonths > 0
+        && /^\d{4}-(0[1-9]|1[0-2])$/.test(investment.startMonth))
+      : [],
+    liabilities: Array.isArray(project.liabilities)
+      ? project.liabilities.filter((liability) => liability
+        && typeof liability.id === "string"
+        && typeof liability.label === "string"
+        && Number.isFinite(liability.balance)
+        && liability.balance > 0
+        && Number.isFinite(liability.monthlyPayment)
+        && liability.monthlyPayment >= 0)
+      : [],
     memberDetails: members.map((_, index) => {
       const details = project.memberDetails?.[index];
+      const bonusMonth = typeof details?.bonusMonth === "string" && /^\d{4}-(0[1-9]|1[0-2])$/.test(details.bonusMonth)
+        ? details.bonusMonth
+        : "";
+      const bonusAmount = bonusMonth && typeof details?.bonusAmount === "number"
+        && Number.isFinite(details.bonusAmount) && details.bonusAmount >= 0
+        ? details.bonusAmount
+        : 0;
       return {
         ...defaultMemberDetails(index),
         ...details,
+        bonusAmount,
+        bonusMonth,
         noteIds: Array.isArray(details?.noteIds) ? details.noteIds : [],
       };
     }),
   };
 }
 
+function monthOffset(startMonth: string, targetMonth: string) {
+  const [startYear, startNumber] = startMonth.split("-").map(Number);
+  const [targetYear, targetNumber] = targetMonth.split("-").map(Number);
+  if (!startYear || !startNumber || !targetYear || !targetNumber) return -1;
+  return (targetYear - startYear) * 12 + targetNumber - startNumber;
+}
+
+function monthKeyOffset(offset: number) {
+  const date = new Date();
+  date.setDate(1);
+  date.setMonth(date.getMonth() + offset);
+  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}`;
+}
+
 function projectMemberSalaryTotal(project: Project) {
   return project.members.reduce((total, _member, index) => {
     const details = projectMemberDetails(project, index);
-    return total + details.salaryAmount * (details.salaryFrequency === "monthly" ? 12 : 1);
+    const bonusOffset = details.bonusMonth ? monthOffset(monthKeyOffset(0), details.bonusMonth) : -1;
+    const projectedBonus = bonusOffset >= 0 && bonusOffset < 12 ? details.bonusAmount : 0;
+    return total + details.salaryAmount * (details.salaryFrequency === "monthly" ? 12 : 1) + projectedBonus;
   }, 0);
 }
 
@@ -639,11 +937,65 @@ function taggedPeopleInContent(content: string, projects: Project[]): TaggedPers
   ));
 }
 
-function notePreviewMarkdown(content: string, notes: Note[], projects: Project[]) {
-  const markdown = content.replace(/\[\[([^\]]+)\]\]/g, (_match, reference: string) => {
+function notePreviewMarkdown(noteId: string, content: string, notes: Note[], folders: string[], projects: Project[], locale: Locale, currency: string) {
+  const investmentByLine = new Map(noteFinanceInvestments(noteId, content).map((investment) => [
+    Number(investment.id.split(":").pop()), investment,
+  ]));
+  const entryByLine = new Map(noteFinanceEntries(noteId, content).map((entry) => [
+    Number(entry.id.split(":").pop()), entry,
+  ]));
+  const liabilityByLine = new Map(noteFinanceLiabilities(noteId, content).map((liability) => [
+    Number(liability.id.split(":").pop()), liability,
+  ]));
+  const money = new Intl.NumberFormat(locale === "fr" ? "fr-FR" : "en-US", { style: "currency", currency });
+  const previewContent = content.split("\n").map((line, index) => {
+    const investment = investmentByLine.get(index);
+    if (investment) {
+      const project = investment.projectName
+        ? projects.find((candidate) => candidate.id === investment.projectName || candidate.name.toLocaleLowerCase() === investment.projectName?.toLocaleLowerCase())
+        : projects.find((candidate) => projectNoteIds(candidate).includes(noteId));
+      const elapsedMonths = monthOffset(investment.startMonth, monthKeyOffset(0));
+      const amortizedMonths = Math.max(0, Math.min(investment.usefulLifeMonths, elapsedMonths + 1));
+      const remainingValue = investment.amount - investment.amount / investment.usefulLifeMonths * amortizedMonths;
+      const [year, month] = investment.startMonth.split("-").map(Number);
+      const startLabel = new Intl.DateTimeFormat(locale === "fr" ? "fr-FR" : "en-US", { month: "short", year: "numeric" })
+        .format(new Date(year, month - 1, 1));
+      const projectLabel = project
+        ? ` · ${locale === "fr" ? "Projet" : "Project"} ${project.name}`
+        : "";
+      return locale === "fr"
+        ? `> **Investissement initial · ${investment.label}** · ${money.format(investment.amount)} · ${money.format(investment.amount / investment.usefulLifeMonths)} / mois · ${investment.usefulLifeMonths} mois · valeur restante ${money.format(remainingValue)} · départ ${startLabel}${projectLabel}`
+        : `> **Initial investment · ${investment.label}** · ${money.format(investment.amount)} · ${money.format(investment.amount / investment.usefulLifeMonths)} / month · ${investment.usefulLifeMonths} months · ${money.format(remainingValue)} remaining · starting ${startLabel}${projectLabel}`;
+    }
+    const entry = entryByLine.get(index);
+    if (entry) {
+      const label = entry.kind === "revenue"
+        ? locale === "fr" ? "Revenu" : "Revenue"
+        : locale === "fr" ? "Dépense" : "Expense";
+      const frequency = entry.frequency === "monthly"
+        ? locale === "fr" ? "Mensuel" : "Monthly"
+        : entry.frequency === "annual"
+          ? locale === "fr" ? "Annuel" : "Annual"
+          : locale === "fr" ? "Ponctuel" : "One-time";
+      return `> **${label} · ${entry.label}** · ${money.format(entry.amount)} · ${frequency}`;
+    }
+    const liability = liabilityByLine.get(index);
+    if (liability) {
+      const rate = liability.annualRate === undefined ? "" : ` · ${liability.annualRate}%`;
+      return locale === "fr"
+        ? `> **Dette · ${liability.label}** · solde ${money.format(liability.balance)} · mensualité ${money.format(liability.monthlyPayment)}${rate}`
+        : `> **Debt · ${liability.label}** · balance ${money.format(liability.balance)} · monthly payment ${money.format(liability.monthlyPayment)}${rate}`;
+    }
+    return line;
+  }).join("\n");
+  const markdown = previewContent.replace(/\[\[([^\]]+)\]\]/g, (_match, reference: string) => {
     const note = resolveNoteLink(reference, notes);
     const alias = reference.split("|")[1]?.trim();
-    if (!note) return alias || reference.split("#")[0];
+    if (!note) {
+      const folder = resolveFolderLink(reference, folders);
+      if (!folder) return alias || reference.split("#")[0];
+      return `[${alias || folder.split("/").pop() || folder}](https://crossvia.local/folder/${encodeURIComponent(folder)})`;
+    }
     return `[${alias || note.title}](https://crossvia.local/note/${encodeURIComponent(note.title)})`;
   });
   const taggedPeople = taggedPeopleInContent(content, projects);
@@ -659,37 +1011,80 @@ function notePreviewMarkdown(content: string, notes: Note[], projects: Project[]
   });
 }
 
-function noteFinanceEntries(noteId: string, content: string): Entry[] {
+function noteFinanceEntries(noteId: string, content: string): ParsedEntry[] {
   return content.split("\n").flatMap((line, index) => {
-    const match = line.match(/^\s*\/(expense|depense|dépense|revenue|revenu)\s+(.+?)\s*\|\s*([^|]+?)(?:\s*\|\s*([^|]+?))?\s*$/i);
-    if (!match) return [];
-    const label = match[2].trim();
-    const amountText = match[3].trim().replace(/\s/g, "");
-    const normalizedAmount = amountText.includes(",") && amountText.includes(".")
-      ? amountText.lastIndexOf(",") > amountText.lastIndexOf(".")
-        ? amountText.replace(/\./g, "").replace(",", ".")
-        : amountText.replace(/,/g, "")
-      : amountText.replace(",", ".");
-    const amount = Number(normalizedAmount);
+    const legacyMatch = line.match(/^\s*\/(expense|depense|dépense|revenue|revenu)\s+(.+?)\s*\|\s*([^|]+?)(?:\s*\|\s*([^|]+?))?\s*$/i);
+    const simpleMatch = line.match(/^\s*\/(expense|depense|dépense|revenue|revenu)\s+([+-]?(?:\d+(?:[.,]\d+)?|[.,]\d+))(?:\s+(monthly|mensuel|mensuelle|annual|annuel|annuelle|yearly|one-time|one\s+time|once|ponctuel|ponctuelle|unique))?\s+(.+?)(?:\s*\|\s*([^|]+?))?\s*$/i);
+    const labelFirstMatch = line.match(/^\s*\/(expense|depense|dépense|revenue|revenu)\s+(.+?)\s+([+-]?(?:\d+(?:[.,]\d+)?|[.,]\d+))(?:\s+(monthly|mensuel|mensuelle|annual|annuel|annuelle|yearly|one-time|one\s+time|once|ponctuel|ponctuelle|unique))?(?:\s*\|\s*([^|]+?))?(?:\s*\|\s*([^|]+?))?\s*$/i);
+    if (!legacyMatch && !simpleMatch && !labelFirstMatch) return [];
+    const label = (simpleMatch ? simpleMatch[4] : labelFirstMatch?.[2] ?? legacyMatch?.[2] ?? "").trim();
+    const amount = parseFinanceAmount(simpleMatch ? simpleMatch[2] : labelFirstMatch?.[3] ?? legacyMatch?.[3] ?? "");
     if (!label || !Number.isFinite(amount) || amount <= 0) return [];
 
-    const frequencyText = (match[4] ?? "one-time").trim().toLocaleLowerCase();
-    const frequency = ["monthly", "mensuel", "mensuelle"].includes(frequencyText)
-      ? "monthly"
-      : ["annual", "annuel", "annuelle", "yearly"].includes(frequencyText)
-        ? "annual"
-        : ["one-time", "one time", "once", "ponctuel", "ponctuelle", "unique"].includes(frequencyText)
-          ? "one-time"
-          : null;
+    const frequencyText = simpleMatch?.[3] ?? labelFirstMatch?.[4] ?? legacyMatch?.[4] ?? "one-time";
+    const frequency = parseFinanceFrequency(frequencyText)
+      ?? (labelFirstMatch && !labelFirstMatch[4] ? "one-time" : null);
     if (!frequency) return [];
 
     return [{
       id: `note-entry:${noteId}:${index}`,
       label,
       amount,
-      kind: ["revenue", "revenu"].includes(match[1].toLocaleLowerCase()) ? "revenue" as const : "expense" as const,
+      kind: ["revenue", "revenu"].includes((simpleMatch?.[1] ?? labelFirstMatch?.[1] ?? legacyMatch?.[1] ?? "").toLocaleLowerCase()) ? "revenue" as const : "expense" as const,
       frequency,
       sourceNoteId: noteId,
+      ...((simpleMatch?.[5] ?? labelFirstMatch?.[5] ?? labelFirstMatch?.[6])?.trim()
+        ? { projectName: (simpleMatch?.[5] ?? labelFirstMatch?.[5] ?? labelFirstMatch?.[6])!.trim() }
+        : {}),
+    }];
+  });
+}
+
+function noteFinanceInvestments(noteId: string, content: string): Investment[] {
+  return content.split("\n").flatMap((line, index) => {
+    const legacyMatch = line.match(/^\s*\/(investment|investissement)\s+([^|]+?)\s*\|\s*([^|]+?)\s*\|\s*(\d+)(?:\s*\|\s*([^|]+?))?(?:\s*\|\s*([^|]+?))?\s*$/i);
+    const simpleMatch = line.match(/^\s*\/(investment|investissement)\s+([^\s|]+)\s+(\d+)\s+(.+?)\s*$/i);
+    if (!legacyMatch && !simpleMatch) return [];
+    const label = (simpleMatch ? simpleMatch[4] : legacyMatch?.[2] ?? "").trim();
+    const amount = parseFinanceAmount(simpleMatch ? simpleMatch[2] : legacyMatch?.[3] ?? "");
+    const usefulLifeMonths = Number(simpleMatch ? simpleMatch[3] : legacyMatch?.[4]);
+    const possibleStartMonth = simpleMatch ? "" : legacyMatch?.[5]?.trim() ?? "";
+    const hasStartMonth = /^\d{4}-(0[1-9]|1[0-2])$/.test(possibleStartMonth);
+    const startMonth = hasStartMonth ? possibleStartMonth : monthKeyOffset(0);
+    const projectName = simpleMatch ? "" : (legacyMatch?.[6] ?? (possibleStartMonth && !hasStartMonth ? possibleStartMonth : "")).trim();
+    if (!label || !Number.isFinite(amount) || amount <= 0 || !Number.isInteger(usefulLifeMonths) || usefulLifeMonths < 1) return [];
+    return [{
+      id: `note-investment:${noteId}:${index}`,
+      label,
+      amount,
+      usefulLifeMonths,
+      startMonth,
+      sourceNoteId: noteId,
+      ...(projectName ? { projectName } : {}),
+    }];
+  });
+}
+
+function noteFinanceLiabilities(noteId: string, content: string): ParsedLiability[] {
+  return content.split("\n").flatMap((line, index) => {
+    const legacyMatch = line.match(/^\s*\/(debt|dette)\s+([^|]+?)\s*\|\s*([^|]+?)\s*\|\s*([^|]+?)(?:\s*\|\s*([^|]+?))?(?:\s*\|\s*(.+?))?\s*$/i);
+    const simpleMatch = line.match(/^\s*\/(debt|dette)\s+([^\s|]+)\s+([^\s|]+)\s+(.+?)\s*$/i);
+    if (!legacyMatch && !simpleMatch) return [];
+    const label = (simpleMatch ? simpleMatch[4] : legacyMatch?.[2] ?? "").trim();
+    const balance = parseFinanceAmount(simpleMatch ? simpleMatch[2] : legacyMatch?.[3] ?? "");
+    const monthlyPayment = parseFinanceAmount(simpleMatch ? simpleMatch[3] : legacyMatch?.[4] ?? "");
+    const annualRate = !simpleMatch && legacyMatch?.[5]?.trim() ? parseFinanceAmount(legacyMatch[5]) : undefined;
+    if (!label || !Number.isFinite(balance) || balance <= 0
+      || !Number.isFinite(monthlyPayment) || monthlyPayment < 0
+      || (annualRate !== undefined && (!Number.isFinite(annualRate) || annualRate < 0))) return [];
+    return [{
+      id: `note-liability:${noteId}:${index}`,
+      label,
+      balance,
+      monthlyPayment,
+      ...(annualRate === undefined ? {} : { annualRate }),
+      sourceNoteId: noteId,
+      ...(!simpleMatch && legacyMatch?.[6]?.trim() ? { projectName: legacyMatch[6].trim() } : {}),
     }];
   });
 }
@@ -699,7 +1094,38 @@ function syncProjectNoteFinance(project: Project, noteId: string, content: strin
     ...project,
     entries: [
       ...project.entries.filter((entry) => entry.sourceNoteId !== noteId),
-      ...noteFinanceEntries(noteId, content),
+      ...noteFinanceEntries(noteId, content)
+        .filter((entry) => !entry.projectName
+          || entry.projectName.toLocaleLowerCase() === project.name.toLocaleLowerCase()
+          || entry.projectName === project.id)
+        .map((entry) => {
+          const projectEntry = { ...entry };
+          delete projectEntry.projectName;
+          return projectEntry;
+        }),
+    ],
+    investments: [
+      ...(project.investments ?? []).filter((investment) => investment.sourceNoteId !== noteId),
+      ...noteFinanceInvestments(noteId, content).filter((investment) =>
+        !investment.projectName
+        || investment.projectName.toLocaleLowerCase() === project.name.toLocaleLowerCase()
+        || investment.projectName === project.id,
+      ).map((investment) => investment.projectName ? { ...investment, projectName: project.id } : investment),
+    ],
+    liabilities: [
+      ...(project.liabilities ?? []).filter((liability) => liability.sourceNoteId !== noteId),
+      ...noteFinanceLiabilities(noteId, content).filter((liability) =>
+        !liability.projectName
+        || liability.projectName.toLocaleLowerCase() === project.name.toLocaleLowerCase()
+        || liability.projectName === project.id,
+      ).map((liability) => ({
+        id: liability.id,
+        label: liability.label,
+        balance: liability.balance,
+        monthlyPayment: liability.monthlyPayment,
+        ...(liability.annualRate === undefined ? {} : { annualRate: liability.annualRate }),
+        sourceNoteId: liability.sourceNoteId,
+      })),
     ],
   };
 }
@@ -749,7 +1175,7 @@ function App() {
   const [view, setView] = useState<View>(() => {
     try {
       const saved = window.localStorage.getItem("crossvia-view");
-      return saved === "notes" || saved === "projects" || saved === "graph" || saved === "statistics" ? saved : "notes";
+      return saved === "notes" || saved === "projects" || saved === "graph" || saved === "statistics" || saved === "budget" ? saved : "notes";
     } catch {
       return "notes";
     }
@@ -778,10 +1204,29 @@ function App() {
     }
   });
   const [query, setQuery] = useState("");
+  const [budgetProjectFilter, setBudgetProjectFilter] = useState("all");
+  const [budgetCategoryFilter, setBudgetCategoryFilter] = useState("all");
+  const [budgetTaxMode, setBudgetTaxMode] = useState<BudgetTaxMode>("ht");
+  const [budgetFolderFilter, setBudgetFolderFilter] = useState("all");
+  const [budgetNoteFilter, setBudgetNoteFilter] = useState("all");
+  const [budgetHorizon, setBudgetHorizon] = useState(12);
+  const [budgetHorizonUnit, setBudgetHorizonUnit] = useState<BudgetHorizonUnit>("month");
+  const [budgetGranularity, setBudgetGranularity] = useState<BudgetGranularity>("month");
+  const [budgetHoveredIndex, setBudgetHoveredIndex] = useState<number | null>(null);
+  const [editingLiabilityId, setEditingLiabilityId] = useState("");
+  const [liabilityDraft, setLiabilityDraft] = useState({
+    projectId: "",
+    label: "",
+    balance: "",
+    monthlyPayment: "",
+    annualRate: "",
+    linkedNoteId: "",
+  });
     const [editingNoteId, setEditingNoteId] = useState("");
     const [noteTitleDraft, setNoteTitleDraft] = useState("");
     const [dragOverFolder, setDragOverFolder] = useState<string | null>(null);
   const [mobileOpen, setMobileOpen] = useState(false);
+    const [sidebarHeaderCollapsed, setSidebarHeaderCollapsed] = useState(false);
   const [folderFormOpen, setFolderFormOpen] = useState(false);
   const [folderNameDraft, setFolderNameDraft] = useState("");
   const [folderParent, setFolderParent] = useState("");
@@ -797,6 +1242,19 @@ function App() {
   const importInput = useRef<HTMLInputElement>(null);
   const markdownInput = useRef<HTMLTextAreaElement>(null);
   const [completion, setCompletion] = useState<CompletionState | null>(null);
+  const [noteFinanceFormOpen, setNoteFinanceFormOpen] = useState(false);
+  const [noteFinanceDraft, setNoteFinanceDraft] = useState(() => ({
+    kind: "revenue" as NoteFinanceKind,
+    projectId: "",
+    label: "",
+    amount: "",
+    amountBasis: "ht" as BudgetTaxMode,
+    frequency: "monthly" as NonNullable<Entry["frequency"]>,
+    usefulLifeMonths: "36",
+    startMonth: monthKeyOffset(0),
+    monthlyPayment: "",
+    annualRate: "",
+  }));
   const [personDraft, setPersonDraft] = useState("");
   const [entryDraft, setEntryDraft] = useState({
     label: "",
@@ -804,6 +1262,13 @@ function App() {
     kind: "expense" as Entry["kind"],
     frequency: "one-time" as NonNullable<Entry["frequency"]>,
   });
+  const [investmentDraft, setInvestmentDraft] = useState(() => ({
+    projectId: "",
+    label: "",
+    amount: "",
+    usefulLifeMonths: "36",
+    startMonth: monthKeyOffset(0),
+  }));
   const [taskDraft, setTaskDraft] = useState("");
   const [editingTaskId, setEditingTaskId] = useState("");
   const [taskEditDraft, setTaskEditDraft] = useState("");
@@ -820,6 +1285,8 @@ function App() {
     role: "",
     salaryAmount: "",
     salaryFrequency: "annual",
+    bonusAmount: "",
+    bonusMonth: "",
     noteIds: [],
     color: "mint",
   });
@@ -837,14 +1304,37 @@ function App() {
   const selectedProject =
     workspace.projects.find((project) => project.id === selectedProjectId) ??
     workspace.projects[0];
+  const folders = Array.from(
+    new Set([
+      ...workspace.folders,
+      ...workspace.notes.map((note) => note.folder),
+    ].filter((folder) => folder && !isRootFolder(folder))),
+  ).sort((left, right) => left.localeCompare(right));
+  const folderPaths = Array.from(new Set(folders.flatMap((folder) => {
+    const segments = folder.split("/");
+    return segments.map((_segment, index) => segments.slice(0, index + 1).join("/"));
+  }))).sort((left, right) => left.localeCompare(right));
   const noteTaggedPeople = selectedNote
     ? taggedPeopleInContent(selectedNote.content, workspace.projects)
     : [];
+  const noteInvestmentNeedsProject = selectedNote
+    ? noteFinanceInvestments(selectedNote.id, selectedNote.content).some((investment) =>
+        !workspace.projects.some((project) => investment.projectName
+          ? investment.projectName.toLocaleLowerCase() === project.name.toLocaleLowerCase() || investment.projectName === project.id
+          : projectNoteIds(project).includes(selectedNote.id)),
+      )
+    : false;
   const completionItems: CompletionItem[] = completion
     ? (completion.kind === "finance"
         ? [
-            { id: "expense", label: t.financeExpense, detail: t.financeSyntax, value: `${locale === "fr" ? "/depense" : "/expense"} `, search: "expense depense dépense" },
-            { id: "revenue", label: t.financeRevenue, detail: t.financeSyntax, value: `${locale === "fr" ? "/revenu" : "/revenue"} `, search: "revenue revenu" },
+            { id: "expense-en", label: `${t.financeExpense} · /expense`, detail: t.financeSyntax, value: "/expense ", search: "expense" },
+            { id: "expense-fr", label: `${t.financeExpense} · /depense`, detail: t.financeSyntax, value: "/depense ", search: "depense dépense" },
+            { id: "revenue-en", label: `${t.financeRevenue} · /revenue`, detail: t.financeSyntax, value: "/revenue ", search: "revenue" },
+            { id: "revenue-fr", label: `${t.financeRevenue} · /revenu`, detail: t.financeSyntax, value: "/revenu ", search: "revenu" },
+            { id: "investment-en", label: `${t.financeInvestment} · /investment`, detail: t.financeInvestmentSyntax, value: "/investment ", search: "investment" },
+            { id: "investment-fr", label: `${t.financeInvestment} · /investissement`, detail: t.financeInvestmentSyntax, value: "/investissement ", search: "investissement" },
+            { id: "debt-en", label: `${t.financeLiability} · /debt`, detail: t.financeLiabilitySyntax, value: "/debt ", search: "debt liability" },
+            { id: "debt-fr", label: `${t.financeLiability} · /dette`, detail: t.financeLiabilitySyntax, value: "/dette ", search: "dette passif" },
           ]
         : completion.kind === "person"
         ? Array.from(new Set(workspace.projects.flatMap((project) => project.members)))
@@ -854,14 +1344,23 @@ function App() {
               detail: workspace.projects.find((project) => project.members.includes(name))?.name ?? "",
               value: `@${name} `,
             }))
-        : workspace.notes
+        : [
+            ...workspace.notes
             .filter((note) => note.id !== selectedNote?.id)
             .map((note) => ({
               id: note.id,
               label: note.title,
               detail: note.filePath ?? note.folder,
               value: `[[${note.filePath ?? note.title}]]`,
-            })))
+            })),
+            ...folderPaths.map((folder) => ({
+              id: `folder:${folder}`,
+              label: folder.split("/").pop() ?? folder,
+              detail: `${t.folderName}: ${folder}`,
+              value: `[[folder:${folder}]]`,
+              kind: "folder" as const,
+            })),
+          ])
         .filter((item) => `${item.label} ${item.detail} ${(item as CompletionItem).search ?? ""}`.toLocaleLowerCase().includes(completion.query.toLocaleLowerCase()))
         .slice(0, 7)
     : [];
@@ -873,16 +1372,6 @@ function App() {
       .toLowerCase()
       .includes(query.toLowerCase()),
   );
-  const folders = Array.from(
-    new Set([
-      ...workspace.folders,
-      ...workspace.notes.map((note) => note.folder),
-    ].filter((folder) => folder && !isRootFolder(folder))),
-  ).sort((left, right) => left.localeCompare(right));
-  const folderPaths = Array.from(new Set(folders.flatMap((folder) => {
-    const segments = folder.split("/");
-    return segments.map((_segment, index) => segments.slice(0, index + 1).join("/"));
-  }))).sort((left, right) => left.localeCompare(right));
   const sidebarFolders = view === "projects" && selectedProject
     ? Array.from(new Set(sidebarNotes.flatMap((note) => {
         if (isRootFolder(note.folder)) return [];
@@ -896,6 +1385,294 @@ function App() {
       style: "currency",
       currency: workspace.settings.currency,
     }).format(amount);
+  const formatBudgetMonth = (month: string) => {
+    const [year, monthNumber] = month.split("-").map(Number);
+    return new Intl.DateTimeFormat(locale === "fr" ? "fr-FR" : "en-US", { month: "short", year: "numeric" })
+      .format(new Date(year, monthNumber - 1, 1));
+  };
+  const openingBalance = Number(workspace.settings.openingBalance ?? 0);
+  const vatRate = Number(workspace.settings.vatRate ?? 20);
+  const vatMultiplier = 1 + vatRate / 100;
+  const budgetNotesInFolder = workspace.notes.filter((note) =>
+    budgetFolderFilter === "all"
+    || (budgetFolderFilter === "__unfiled__"
+      ? isRootFolder(note.folder)
+      : note.folder === budgetFolderFilter || note.folder.startsWith(`${budgetFolderFilter}/`)),
+  );
+  const budgetSourceNoteIds = new Set((budgetNoteFilter === "all"
+    ? budgetNotesInFolder
+    : budgetNotesInFolder.filter((note) => note.id === budgetNoteFilter)).map((note) => note.id));
+  const budgetSourceFilterActive = budgetFolderFilter !== "all" || budgetNoteFilter !== "all";
+  const budgetProjectHasSource = (project: Project) => projectNoteIds(project).some((noteId) => budgetSourceNoteIds.has(noteId))
+    || project.entries.some((entry) => Boolean(entry.sourceNoteId && budgetSourceNoteIds.has(entry.sourceNoteId)))
+    || (project.investments ?? []).some((investment) => Boolean(investment.sourceNoteId && budgetSourceNoteIds.has(investment.sourceNoteId)))
+    || (project.liabilities ?? []).some((liability) => Boolean((liability.sourceNoteId ?? liability.linkedNoteId) && budgetSourceNoteIds.has((liability.sourceNoteId ?? liability.linkedNoteId)!)))
+    || (project.memberDetails ?? []).some((details) => details.noteIds.some((noteId) => budgetSourceNoteIds.has(noteId)));
+  const budgetSourceMatches = (noteId: string | undefined, project: Project) => {
+    if (!budgetSourceFilterActive) return true;
+    const sourceNoteId = noteId ?? projectNoteIds(project).find((projectNoteId) => budgetSourceNoteIds.has(projectNoteId));
+    return sourceNoteId ? budgetSourceNoteIds.has(sourceNoteId) : false;
+  };
+  const budgetScopeProjects = workspace.projects.filter((project) =>
+    (budgetProjectFilter === "all" || project.id === budgetProjectFilter)
+    && (!budgetSourceFilterActive || budgetProjectHasSource(project)),
+  );
+  const budgetDaily = budgetGranularity === "day";
+  const budgetHorizonMonths = budgetHorizon * (budgetHorizonUnit === "year" ? 12 : 1);
+  const budgetStartDate = new Date();
+  budgetStartDate.setHours(0, 0, 0, 0);
+  const budgetPeriodStartDate = new Date(budgetStartDate);
+  if (!budgetDaily) budgetPeriodStartDate.setDate(1);
+  const budgetEndDate = new Date(budgetPeriodStartDate);
+  const startDay = budgetPeriodStartDate.getDate();
+  budgetEndDate.setDate(1);
+  budgetEndDate.setMonth(budgetEndDate.getMonth() + budgetHorizonMonths);
+  budgetEndDate.setDate(Math.min(startDay, new Date(budgetEndDate.getFullYear(), budgetEndDate.getMonth() + 1, 0).getDate()));
+  const budgetDailyDayCount = Math.max(1, Math.floor((budgetEndDate.getTime() - budgetStartDate.getTime()) / 86400000));
+  const budgetForecastLength = budgetDaily ? budgetDailyDayCount : budgetHorizonMonths;
+  const budgetForecast = Array.from({ length: budgetForecastLength }, (_period, monthIndex) => {
+    const month = {
+      label: "",
+      revenue: 0,
+      spending: 0,
+      amortization: 0,
+      categories: { revenue: 0, expense: 0, salary: 0, bonus: 0, asset: 0, liability: 0 } as Record<BudgetCategory, number>,
+      projectCategories: {} as Record<string, Record<BudgetCategory, number>>,
+    };
+    const targetDate = new Date(budgetStartDate);
+    if (budgetDaily) {
+      targetDate.setDate(targetDate.getDate() + monthIndex);
+    } else {
+      targetDate.setDate(1);
+      targetDate.setMonth(targetDate.getMonth() + monthIndex);
+    }
+    const targetMonth = `${targetDate.getFullYear()}-${String(targetDate.getMonth() + 1).padStart(2, "0")}`;
+    const daysInMonth = new Date(targetDate.getFullYear(), targetDate.getMonth() + 1, 0).getDate();
+    const recurringAmountDivisor = budgetDaily ? daysInMonth : 1;
+    month.label = budgetDaily
+      ? new Intl.DateTimeFormat(locale === "fr" ? "fr-FR" : "en-US", { month: "numeric", day: "numeric", year: "2-digit" }).format(targetDate)
+      : new Intl.DateTimeFormat(locale === "fr" ? "fr-FR" : "en-US", { month: "short", year: "2-digit" }).format(targetDate);
+    budgetScopeProjects.forEach((project) => {
+      const projectCategories = month.projectCategories[project.id]
+        ?? (month.projectCategories[project.id] = { revenue: 0, expense: 0, salary: 0, bonus: 0, asset: 0, liability: 0 });
+      project.entries.forEach((entry) => {
+        if (!budgetSourceMatches(entry.sourceNoteId, project)) return;
+        const amount = entry.frequency === "monthly"
+          ? entry.amount / recurringAmountDivisor
+          : entry.frequency === "annual"
+            ? entry.amount / 12 / recurringAmountDivisor
+            : monthIndex === 0 ? entry.amount : 0;
+        month.categories[entry.kind] += amount;
+        projectCategories[entry.kind] += amount;
+        if (entry.kind === "revenue") month.revenue += amount;
+        else month.spending += amount;
+      });
+      project.members.forEach((_member, memberIndex) => {
+        const details = projectMemberDetails(project, memberIndex);
+        const memberNoteId = details.noteIds[0] ?? project.sourceNoteId ?? projectNoteIds(project)[0];
+        if (!budgetSourceMatches(memberNoteId, project)) return;
+        const amount = normalizedMonthlyAmount(details.salaryAmount, details.salaryFrequency) / recurringAmountDivisor;
+        month.spending += amount;
+        month.categories.salary += amount;
+        projectCategories.salary += amount;
+        if (details.bonusAmount > 0 && details.bonusMonth === targetMonth && (!budgetDaily || targetDate.getDate() === 1)) {
+          month.spending += details.bonusAmount;
+          month.categories.bonus += details.bonusAmount;
+          projectCategories.bonus += details.bonusAmount;
+        }
+      });
+      (project.liabilities ?? []).forEach((liability) => {
+        if (!budgetSourceMatches(liability.sourceNoteId ?? liability.linkedNoteId, project)) return;
+        const amount = liability.monthlyPayment / recurringAmountDivisor;
+        month.spending += amount;
+        month.categories.liability += amount;
+        projectCategories.liability += amount;
+      });
+      (project.investments ?? []).forEach((investment) => {
+        if (!budgetSourceMatches(investment.sourceNoteId, project)) return;
+        if (targetMonth === investment.startMonth && (!budgetDaily || targetDate.getDate() === 1)) {
+          month.spending += investment.amount;
+          month.categories.asset += investment.amount;
+          projectCategories.asset += investment.amount;
+        }
+        const elapsedMonths = monthOffset(investment.startMonth, targetMonth);
+        if (elapsedMonths < 0 || elapsedMonths >= investment.usefulLifeMonths) return;
+        month.amortization += investment.amount / investment.usefulLifeMonths / recurringAmountDivisor;
+      });
+    });
+    return month;
+  });
+  const selectedBudgetCategories: BudgetCategory[] = budgetCategoryFilter === "all"
+    ? ["revenue", "expense", "salary", "bonus", "asset", "liability"]
+    : [budgetCategoryFilter as BudgetCategory];
+  const budgetTaxFactor = (category: BudgetCategory) => budgetTaxMode === "ttc"
+    && (category === "revenue" || category === "expense" || category === "asset")
+    ? vatMultiplier
+    : 1;
+  const budgetViewForecast = budgetForecast.map((month) => {
+    const revenue = selectedBudgetCategories.includes("revenue")
+      ? month.categories.revenue * budgetTaxFactor("revenue")
+      : 0;
+    const spending = selectedBudgetCategories
+      .filter((category) => category !== "revenue")
+      .reduce((total, category) => total + month.categories[category] * budgetTaxFactor(category), 0);
+    return {
+      ...month,
+      revenue,
+      spending,
+      amortization: selectedBudgetCategories.includes("asset") ? month.amortization * budgetTaxFactor("asset") : 0,
+    };
+  });
+  const budgetTotals = budgetViewForecast.reduce((totals, month) => ({
+    revenue: totals.revenue + month.revenue,
+    spending: totals.spending + month.spending,
+  }), { revenue: 0, spending: 0 });
+  const budgetClosingBalance = openingBalance + budgetTotals.revenue - budgetTotals.spending;
+  const investmentRows = budgetScopeProjects.flatMap((project) =>
+    (project.investments ?? []).filter((investment) => budgetSourceMatches(investment.sourceNoteId, project)).map((investment) => {
+      const monthlyAmount = investment.amount / investment.usefulLifeMonths;
+      const elapsedMonths = monthOffset(investment.startMonth, monthKeyOffset(0));
+      const amortizedMonths = Math.max(0, Math.min(investment.usefulLifeMonths, elapsedMonths + 1));
+      const amortizedAmount = Math.min(investment.amount, monthlyAmount * amortizedMonths);
+      return {
+        project,
+        investment,
+        monthlyAmount,
+        amortizedAmount,
+        remainingValue: investment.amount - amortizedAmount,
+      };
+    }),
+  );
+  const budgetRemainingValue = investmentRows.reduce((total, row) => total + row.remainingValue, 0) * budgetTaxFactor("asset");
+  const budgetProjects = budgetScopeProjects.map((project) => {
+    const revenue = budgetViewForecast.reduce((total, month) => total
+      + (selectedBudgetCategories.includes("revenue") ? (month.projectCategories[project.id]?.revenue ?? 0) * budgetTaxFactor("revenue") : 0), 0);
+    const spending = budgetViewForecast.reduce((total, month) => total + selectedBudgetCategories
+      .filter((category) => category !== "revenue")
+      .reduce((categoryTotal, category) => categoryTotal + (month.projectCategories[project.id]?.[category] ?? 0) * budgetTaxFactor(category), 0), 0);
+    return { project, revenue, spending, net: revenue - spending };
+  }).sort((left, right) => (right.revenue + right.spending) - (left.revenue + left.spending));
+  const budgetLiabilityTotal = budgetScopeProjects.reduce((total, project) => total + (project.liabilities ?? [])
+    .filter((liability) => budgetSourceMatches(liability.sourceNoteId ?? liability.linkedNoteId, project))
+    .reduce((sum, liability) => sum + liability.balance, 0), 0);
+  const budgetPayrollTotal = budgetViewForecast.reduce((total, month) => total
+    + (selectedBudgetCategories.includes("salary") ? month.categories.salary : 0)
+    + (selectedBudgetCategories.includes("bonus") ? month.categories.bonus : 0), 0);
+  const budgetRows: { id: string; label: string; category: BudgetCategory; amount: number; detail: string; project: Project; noteId?: string }[] = [
+    ...budgetScopeProjects.flatMap((project) => project.entries.map((entry) => ({
+      id: entry.id,
+      label: entry.label,
+      category: entry.kind,
+      amount: entry.amount * budgetTaxFactor(entry.kind),
+      detail: locale === "fr"
+        ? entry.frequency === "monthly" ? "Mensuel" : entry.frequency === "annual" ? "Annuel" : "Ponctuel"
+        : entry.frequency === "monthly" ? "Monthly" : entry.frequency === "annual" ? "Annual" : "One-time",
+      project,
+      noteId: entry.sourceNoteId,
+    }))),
+    ...budgetScopeProjects.flatMap((project) => project.members.flatMap((member, index) => {
+      const details = projectMemberDetails(project, index);
+      const noteId = details.noteIds[0] ?? project.sourceNoteId ?? projectNoteIds(project)[0];
+      return [
+        ...(details.salaryAmount > 0 ? [{
+          id: `salary:${project.id}:${index}`,
+          label: member,
+          category: "salary" as const,
+          amount: details.salaryAmount,
+          detail: locale === "fr"
+            ? details.salaryFrequency === "monthly" ? "Mensuel" : "Annuel"
+            : details.salaryFrequency,
+          project,
+          noteId,
+        }] : []),
+        ...(details.bonusAmount > 0 && details.bonusMonth ? [{
+          id: `bonus:${project.id}:${index}`,
+          label: `${member} · ${t.budgetBonus}`,
+          category: "bonus" as const,
+          amount: details.bonusAmount,
+          detail: formatBudgetMonth(details.bonusMonth),
+          project,
+          noteId,
+        }] : []),
+      ];
+    })),
+    ...investmentRows.map(({ project, investment, monthlyAmount, remainingValue }) => ({
+      id: investment.id,
+      label: investment.label,
+      category: "asset" as const,
+      amount: remainingValue * budgetTaxFactor("asset"),
+      detail: `${formatMoney(monthlyAmount)} / ${locale === "fr" ? "mois" : "month"}`,
+      project,
+      noteId: investment.sourceNoteId ?? project.sourceNoteId ?? projectNoteIds(project)[0],
+    })),
+    ...budgetScopeProjects.flatMap((project) => (project.liabilities ?? []).map((liability) => ({
+      id: liability.id,
+      label: liability.label,
+      category: "liability" as const,
+      amount: liability.balance,
+      detail: `${formatMoney(liability.monthlyPayment)} / ${locale === "fr" ? "mois" : "month"}${liability.annualRate === undefined ? "" : ` · ${liability.annualRate}%`}`,
+      project,
+      noteId: liability.sourceNoteId ?? liability.linkedNoteId,
+    }))),
+  ].filter((row) => (budgetCategoryFilter === "all" || row.category === budgetCategoryFilter)
+    && budgetSourceMatches(row.noteId, row.project));
+  const budgetCategoryLabel: Record<BudgetCategory, string> = {
+    revenue: t.budgetRevenueCategory,
+    expense: t.budgetExpenseCategory,
+    salary: t.budgetSalaryCategory,
+    bonus: t.budgetBonusCategory,
+    asset: t.budgetAssetCategory,
+    liability: t.budgetLiabilityCategory,
+  };
+  const budgetActiveProjects = budgetProjects.filter((item) => item.revenue > 0 || item.spending > 0
+    || budgetRows.some((row) => row.project.id === item.project.id)).length;
+  const budgetMaxMonthly = Math.max(1, ...budgetViewForecast.flatMap((month) => [month.revenue, month.spending, month.amortization]));
+  const budgetMaxProject = Math.max(1, ...budgetProjects.map((item) => item.revenue + item.spending));
+  const budgetMonths = budgetViewForecast.map((month) => month.label);
+  const budgetChartTargetStep = budgetDaily ? budgetViewForecast.length <= 30 ? 24 : 8 : 64;
+  const budgetChartWidth = Math.max(840, budgetViewForecast.length * budgetChartTargetStep + 104);
+  const budgetChartLeft = 52;
+  const budgetChartRight = budgetChartWidth - 52;
+  const budgetChartStep = (budgetChartWidth - budgetChartLeft - 52) / budgetViewForecast.length;
+  const budgetChartBarWidth = Math.min(22, Math.max(1, (budgetChartStep - 2) / 3));
+  const budgetChartGroupWidth = budgetChartBarWidth * 3 + 2;
+  const budgetChartLabelEvery = Math.max(1, Math.ceil(48 / budgetChartStep));
+  const formatAxisMoney = (amount: number) => new Intl.NumberFormat(locale === "fr" ? "fr-FR" : "en-US", {
+    style: "currency",
+    currency: workspace.settings.currency,
+    notation: "compact",
+    maximumFractionDigits: 1,
+  }).format(amount);
+  const budgetFlowTicks = Array.from({ length: 5 }, (_tick, index) => ({
+    y: 32 + index * 135 / 4,
+    value: budgetMaxMonthly * (1 - index / 4),
+  }));
+  const budgetCumulativePoints = budgetViewForecast.reduce<{ value: number; x: number; monthIndex: number }[]>((points, month, monthIndex) => {
+    const previousValue = points[points.length - 1]?.value ?? openingBalance;
+    points.push({
+      value: previousValue + month.revenue - month.spending,
+      x: budgetChartLeft + (monthIndex + 1) * budgetChartStep,
+      monthIndex,
+    });
+    return points;
+  }, []);
+  const budgetCumulativeMin = Math.min(0, openingBalance, ...budgetCumulativePoints.map((point) => point.value));
+  const budgetCumulativeMax = Math.max(0, openingBalance, ...budgetCumulativePoints.map((point) => point.value));
+  const budgetCumulativeRange = Math.max(1, budgetCumulativeMax - budgetCumulativeMin);
+  const budgetCumulativeY = (value: number) => 167 - (value - budgetCumulativeMin) / budgetCumulativeRange * 135;
+  const budgetCumulativeTicks = Array.from({ length: 5 }, (_tick, index) => ({
+    y: 32 + index * 135 / 4,
+    value: budgetCumulativeMax - budgetCumulativeRange * index / 4,
+  }));
+  const budgetCumulativePath = budgetCumulativePoints.length
+    ? `M ${budgetChartLeft} ${budgetCumulativeY(openingBalance)} ${budgetCumulativePoints.map((point) => `L ${point.x} ${budgetCumulativeY(point.value)}`).join(" ")}`
+    : "";
+  const budgetLastDate = new Date(budgetEndDate);
+  budgetLastDate.setDate(budgetLastDate.getDate() - 1);
+  const budgetRangeFormatter = new Intl.DateTimeFormat(locale === "fr" ? "fr-FR" : "en-US", { year: "numeric", month: "short", day: "numeric" });
+  const budgetDateRange = `${budgetRangeFormatter.format(budgetPeriodStartDate)} – ${budgetRangeFormatter.format(budgetLastDate)}`;
+  const budgetHoveredMonth = budgetHoveredIndex === null ? undefined : budgetViewForecast[budgetHoveredIndex];
+  const budgetHoveredCumulative = budgetHoveredIndex === null ? undefined : budgetCumulativePoints[budgetHoveredIndex]?.value;
   const projectStatus = (status: string) => {
     if (locale !== "fr") return status;
     const frenchStatuses: Record<string, string> = {
@@ -999,10 +1776,18 @@ function App() {
       try {
         const data = await spaceApiRequest<Workspace>("/api/workspace", selectedSpaceId);
         if (cancelled) return;
+        const loadedNotes = data.notes ?? [];
+        const loadedProjects = (data.projects ?? []).map(normalizeProject).map((project) =>
+          projectNoteIds(project).reduce((currentProject, noteId) => {
+            const note = loadedNotes.find((candidate) => candidate.id === noteId);
+            return note ? syncProjectNoteFinance(currentProject, note.id, note.content) : currentProject;
+          }, project),
+        );
         const hydrated = {
           ...starter,
           ...data,
-          projects: (data.projects ?? []).map(normalizeProject),
+          notes: loadedNotes,
+          projects: loadedProjects,
           workspaceIcon: data.workspaceIcon ?? "",
           settings: { ...starter.settings, ...data.settings },
           folders: data.folders ?? [],
@@ -1269,6 +2054,22 @@ function App() {
     }
   }
 
+  async function moveFolderToParent(folder: string, parent: string) {
+    const name = folder.split("/").pop() ?? folder;
+    const target = [parent, name].filter(Boolean).join("/");
+    if (target === folder || parent.startsWith(`${folder}/`)) return;
+    try {
+      const next = await spaceApiRequest<Workspace>("/api/folders", selectedSpaceId, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ from: folder, to: target }),
+      });
+      setWorkspace(next);
+    } catch {
+      setSaveState("error");
+    }
+  }
+
   function saveWorkspaceName(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const name = workspaceNameDraft.trim();
@@ -1408,14 +2209,56 @@ function App() {
           : note,
       );
       const updatedNote = notes.find((note) => note.id === noteId);
+      const noteEntries = patch.content !== undefined && updatedNote
+        ? noteFinanceEntries(noteId, updatedNote.content)
+        : [];
+      const noteInvestments = patch.content !== undefined && updatedNote
+        ? noteFinanceInvestments(noteId, updatedNote.content)
+        : [];
+      const noteLiabilities = patch.content !== undefined && updatedNote
+        ? noteFinanceLiabilities(noteId, updatedNote.content)
+        : [];
+      const requestedProjectName = [...noteEntries, ...noteInvestments, ...noteLiabilities].find((item) =>
+        item.projectName?.toLocaleLowerCase() === updatedNote?.title.toLocaleLowerCase()
+        && !current.projects.some((project) => project.name.toLocaleLowerCase() === item.projectName?.toLocaleLowerCase()),
+      )?.projectName;
+      const createdProject: Project | undefined = requestedProjectName && updatedNote
+        ? {
+            id: `project-${Date.now()}`,
+            name: requestedProjectName,
+            description: "",
+            status: locale === "fr" ? "Planification" : "Planning",
+            members: [],
+            memberDetails: [],
+            entries: [],
+            investments: [],
+            liabilities: [],
+            tasks: [],
+            noteIds: [noteId],
+            sourceNoteId: noteId,
+          }
+        : undefined;
+      const projectsToUpdate = createdProject ? [...current.projects, createdProject] : current.projects;
+      const projects = patch.content !== undefined && updatedNote
+        ? projectsToUpdate.map((project) => {
+            const linked = projectNoteIds(project).includes(noteId);
+            const entryTargeted = noteEntries.some((entry) => entry.projectName
+              && (entry.projectName.toLocaleLowerCase() === project.name.toLocaleLowerCase() || entry.projectName === project.id));
+            const targeted = noteInvestments.some((investment) => investment.projectName
+              && (investment.projectName.toLocaleLowerCase() === project.name.toLocaleLowerCase() || investment.projectName === project.id));
+            const debtTargeted = noteLiabilities.some((liability) => liability.projectName
+              && (liability.projectName.toLocaleLowerCase() === project.name.toLocaleLowerCase() || liability.projectName === project.id));
+            if (!linked && !entryTargeted && !targeted && !debtTargeted) return project;
+            const nextProject = (entryTargeted || targeted || debtTargeted) && !linked
+              ? { ...project, noteIds: [...projectNoteIds(project), noteId] }
+              : project;
+            return syncProjectNoteFinance(nextProject, noteId, updatedNote.content);
+          })
+        : current.projects;
       return {
         ...current,
         notes,
-        ...(patch.content !== undefined && updatedNote
-          ? { projects: current.projects.map((project) => projectNoteIds(project).includes(noteId)
-              ? syncProjectNoteFinance(project, noteId, updatedNote.content)
-              : project) }
-          : {}),
+        ...(patch.content !== undefined && updatedNote ? { projects } : {}),
       };
     });
   }
@@ -1438,7 +2281,12 @@ function App() {
   function handleNoteDrop(event: DragEvent<HTMLElement>, folder: string) {
     event.preventDefault();
     event.stopPropagation();
-    moveNoteToFolder(event.dataTransfer.getData("text/plain"), folder);
+    const draggedFolder = event.dataTransfer.getData("application/x-crossvia-folder");
+    if (draggedFolder && folder !== "Unfiled") {
+      void moveFolderToParent(draggedFolder, folder);
+    } else if (!draggedFolder) {
+      moveNoteToFolder(event.dataTransfer.getData("text/plain"), folder);
+    }
     setDragOverFolder(null);
   }
 
@@ -1515,6 +2363,16 @@ function App() {
     }
   }
 
+  function openLinkedFolder(folderPath: string) {
+    const match = workspace.notes.find((note) =>
+      note.folder === folderPath || note.folder.startsWith(`${folderPath}/`),
+    );
+    if (match) {
+      setSelectedNoteId(match.id);
+      setView("notes");
+    }
+  }
+
   function createProject() {
     const id = `project-${Date.now()}`;
     const project: Project = {
@@ -1567,8 +2425,9 @@ function App() {
     const summary = selectedNote.content
       .split("\n")
       .find((line) => line.trim() && !line.trim().startsWith("#"));
+    const projectId = `project-${Date.now()}`;
     const project: Project = {
-      id: `project-${Date.now()}`,
+      id: projectId,
       name: selectedNote.title || t.untitled,
       description:
         summary
@@ -1578,7 +2437,32 @@ function App() {
       status: locale === "fr" ? "Planification" : "Planning",
       members: [],
       memberDetails: [],
-      entries: noteFinanceEntries(selectedNote.id, selectedNote.content),
+      entries: noteFinanceEntries(selectedNote.id, selectedNote.content)
+        .filter((entry) => !entry.projectName
+          || entry.projectName.toLocaleLowerCase() === selectedNote.title.toLocaleLowerCase()
+          || entry.projectName === projectId)
+        .map((entry) => {
+          const projectEntry = { ...entry };
+          delete projectEntry.projectName;
+          return projectEntry;
+        }),
+      investments: noteFinanceInvestments(selectedNote.id, selectedNote.content).filter((investment) =>
+        !investment.projectName
+        || investment.projectName.toLocaleLowerCase() === selectedNote.title.toLocaleLowerCase()
+        || investment.projectName === projectId,
+      ).map((investment) => investment.projectName ? { ...investment, projectName: projectId } : investment),
+      liabilities: noteFinanceLiabilities(selectedNote.id, selectedNote.content).filter((liability) =>
+        !liability.projectName
+        || liability.projectName.toLocaleLowerCase() === selectedNote.title.toLocaleLowerCase()
+        || liability.projectName === projectId,
+      ).map((liability) => ({
+        id: liability.id,
+        label: liability.label,
+        balance: liability.balance,
+        monthlyPayment: liability.monthlyPayment,
+        ...(liability.annualRate === undefined ? {} : { annualRate: liability.annualRate }),
+        sourceNoteId: liability.sourceNoteId,
+      })),
       tasks,
       noteIds: [selectedNote.id],
       sourceNoteId: selectedNote.id,
@@ -1636,6 +2520,148 @@ function App() {
       kind: "expense",
       frequency: "one-time",
     });
+  }
+
+  function addInvestment(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const amount = Number(investmentDraft.amount);
+    const usefulLifeMonths = Number(investmentDraft.usefulLifeMonths);
+    const validStartMonth = /^\d{4}-(0[1-9]|1[0-2])$/.test(investmentDraft.startMonth);
+    if (!investmentDraft.label.trim() || !Number.isFinite(amount) || amount <= 0
+      || !Number.isInteger(usefulLifeMonths) || usefulLifeMonths < 1
+      || !validStartMonth || !workspace.projects.some((project) => project.id === investmentDraft.projectId)) return;
+    const investment: Investment = {
+      id: `investment-${Date.now()}`,
+      label: investmentDraft.label.trim(),
+      amount,
+      usefulLifeMonths,
+      startMonth: investmentDraft.startMonth,
+    };
+    setWorkspace((current) => ({
+      ...current,
+      projects: current.projects.map((project) => project.id === investmentDraft.projectId
+        ? { ...project, investments: [...(project.investments ?? []), investment] }
+        : project),
+    }));
+    setInvestmentDraft((current) => ({ ...current, label: "", amount: "" }));
+  }
+
+  function addLiability(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const balance = Number(liabilityDraft.balance);
+    const monthlyPayment = liabilityDraft.monthlyPayment.trim() ? Number(liabilityDraft.monthlyPayment) : 0;
+    const annualRate = liabilityDraft.annualRate.trim() ? Number(liabilityDraft.annualRate) : undefined;
+    if (!liabilityDraft.label.trim() || !Number.isFinite(balance) || balance <= 0
+      || !Number.isFinite(monthlyPayment) || monthlyPayment < 0
+      || (annualRate !== undefined && (!Number.isFinite(annualRate) || annualRate < 0))
+      || !workspace.projects.some((project) => project.id === liabilityDraft.projectId)) return;
+    const liability: Liability = {
+      id: editingLiabilityId || `liability-${Date.now()}`,
+      label: liabilityDraft.label.trim(),
+      balance,
+      monthlyPayment,
+      ...(annualRate === undefined ? {} : { annualRate }),
+      ...(liabilityDraft.linkedNoteId ? { linkedNoteId: liabilityDraft.linkedNoteId } : {}),
+    };
+    setWorkspace((current) => ({
+      ...current,
+      projects: current.projects.map((project) => project.id === liabilityDraft.projectId
+        ? {
+            ...project,
+            liabilities: editingLiabilityId
+              ? (project.liabilities ?? []).map((item) => item.id === editingLiabilityId ? liability : item)
+              : [...(project.liabilities ?? []), liability],
+          }
+        : project),
+    }));
+    setEditingLiabilityId("");
+    setLiabilityDraft((current) => ({ ...current, label: "", balance: "", monthlyPayment: "", annualRate: "", linkedNoteId: "" }));
+  }
+
+  function beginLiabilityEdit(projectId: string, liability: Liability) {
+    setEditingLiabilityId(liability.id);
+    setLiabilityDraft({
+      projectId,
+      label: liability.label,
+      balance: String(liability.balance),
+      monthlyPayment: String(liability.monthlyPayment),
+      annualRate: liability.annualRate === undefined ? "" : String(liability.annualRate),
+      linkedNoteId: liability.linkedNoteId ?? "",
+    });
+  }
+
+  function removeLiability(projectId: string, liabilityId: string) {
+    setWorkspace((current) => ({
+      ...current,
+      projects: current.projects.map((project) => project.id === projectId
+        ? { ...project, liabilities: (project.liabilities ?? []).filter((liability) => liability.id !== liabilityId) }
+        : project),
+    }));
+    if (editingLiabilityId === liabilityId) {
+      setEditingLiabilityId("");
+      setLiabilityDraft((current) => ({ ...current, label: "", balance: "", monthlyPayment: "", annualRate: "", linkedNoteId: "" }));
+    }
+  }
+
+  function addNoteFinanceCommand(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!selectedNote) return;
+    const label = noteFinanceDraft.label.trim().replace(/\|/g, "/").replace(/\s*\n\s*/g, " ");
+    const enteredAmount = parseFinanceAmount(noteFinanceDraft.amount);
+    const amount = noteFinanceDraft.kind !== "debt" && noteFinanceDraft.amountBasis === "ttc"
+      ? Math.round((enteredAmount / vatMultiplier + Number.EPSILON) * 100) / 100
+      : enteredAmount;
+    const project = workspace.projects.find((item) => item.id === noteFinanceDraft.projectId);
+    const projectName = noteFinanceDraft.projectId === "__create_from_note__"
+      ? selectedNote.title.trim() || t.untitled
+      : project?.name;
+    if (!label || !projectName) return;
+    let command = "";
+    if (noteFinanceDraft.kind === "revenue" || noteFinanceDraft.kind === "expense") {
+      if (!Number.isFinite(amount) || amount <= 0) return;
+      const commandType = noteFinanceDraft.kind === "revenue"
+        ? locale === "fr" ? "revenu" : "revenue"
+        : locale === "fr" ? "depense" : "expense";
+      const frequency = noteFinanceDraft.frequency === "monthly"
+        ? locale === "fr" ? "mensuel" : "monthly"
+        : noteFinanceDraft.frequency === "annual"
+          ? locale === "fr" ? "annuel" : "annual"
+          : locale === "fr" ? "ponctuel" : "one-time";
+      command = `/${commandType} ${amount} ${frequency} ${label} | ${projectName}`;
+    } else if (noteFinanceDraft.kind === "investment") {
+      const usefulLifeMonths = Number(noteFinanceDraft.usefulLifeMonths);
+      const validStartMonth = /^\d{4}-(0[1-9]|1[0-2])$/.test(noteFinanceDraft.startMonth);
+      if (!Number.isFinite(amount) || amount <= 0 || !Number.isInteger(usefulLifeMonths)
+        || usefulLifeMonths < 1 || !validStartMonth) return;
+      const commandType = locale === "fr" ? "investissement" : "investment";
+      command = `/${commandType} ${label} | ${amount} | ${usefulLifeMonths} | ${noteFinanceDraft.startMonth} | ${projectName}`;
+    } else {
+      const monthlyPayment = noteFinanceDraft.monthlyPayment.trim()
+        ? parseFinanceAmount(noteFinanceDraft.monthlyPayment)
+        : 0;
+      const annualRate = noteFinanceDraft.annualRate.trim()
+        ? parseFinanceAmount(noteFinanceDraft.annualRate)
+        : 0;
+      if (!Number.isFinite(amount) || amount <= 0 || !Number.isFinite(monthlyPayment) || monthlyPayment < 0
+        || !Number.isFinite(annualRate) || annualRate < 0) return;
+      const commandType = locale === "fr" ? "dette" : "debt";
+      command = `/${commandType} ${label} | ${amount} | ${monthlyPayment} | ${annualRate} | ${projectName}`;
+    }
+    const content = selectedNote.content.trim()
+      ? `${selectedNote.content.trim()}\n\n${command}`
+      : command;
+    updateNote({ content });
+    setNoteFinanceFormOpen(false);
+    setNoteFinanceDraft({ kind: "revenue", projectId: "", label: "", amount: "", amountBasis: "ht", frequency: "monthly", usefulLifeMonths: "36", startMonth: monthKeyOffset(0), monthlyPayment: "", annualRate: "" });
+  }
+
+  function removeInvestment(projectId: string, investmentId: string) {
+    setWorkspace((current) => ({
+      ...current,
+      projects: current.projects.map((project) => project.id === projectId
+        ? { ...project, investments: (project.investments ?? []).filter((investment) => investment.id !== investmentId) }
+        : project),
+    }));
   }
 
   function addTask(event: FormEvent<HTMLFormElement>) {
@@ -1736,11 +2762,17 @@ function App() {
     event.preventDefault();
     if (!selectedProject || editingMemberIndex === null || !memberEditDraft.name.trim()) return;
     const salaryAmount = memberEditDraft.salaryAmount.trim() ? Number(memberEditDraft.salaryAmount) : 0;
-    if (!Number.isFinite(salaryAmount) || salaryAmount < 0) return;
+    const bonusAmount = memberEditDraft.bonusAmount.trim() ? Number(memberEditDraft.bonusAmount) : 0;
+    const bonusMonthIsValid = /^\d{4}-(0[1-9]|1[0-2])$/.test(memberEditDraft.bonusMonth);
+    if (!Number.isFinite(salaryAmount) || salaryAmount < 0
+      || !Number.isFinite(bonusAmount) || bonusAmount < 0
+      || (bonusAmount > 0 && !bonusMonthIsValid)) return;
     const details: MemberDetails = {
       role: memberEditDraft.role.trim() || defaultMemberDetails(editingMemberIndex).role,
       salaryAmount,
       salaryFrequency: memberEditDraft.salaryFrequency,
+      bonusAmount,
+      bonusMonth: bonusAmount > 0 ? memberEditDraft.bonusMonth : "",
       noteIds: memberEditDraft.noteIds,
       color: memberEditDraft.color,
     };
@@ -1755,7 +2787,7 @@ function App() {
         : project),
     }));
     setEditingMemberIndex(null);
-    setMemberEditDraft({ name: "", role: "", salaryAmount: "", salaryFrequency: "annual", noteIds: [], color: "mint" });
+    setMemberEditDraft({ name: "", role: "", salaryAmount: "", salaryFrequency: "annual", bonusAmount: "", bonusMonth: "", noteIds: [], color: "mint" });
   }
 
   function removeMember(memberIndex: number) {
@@ -1859,6 +2891,7 @@ function App() {
     .filter((entry) => entry.connections > 0)
     .sort((left, right) => right.connections - left.connections || left.note.title.localeCompare(right.note.title))
     .slice(0, 5);
+  const maxNoteConnections = mostConnectedNotes[0]?.connections ?? 1
   const rootNoteCount = workspace.notes.filter((note) => isRootFolder(note.folder)).length;
   const folderStatistics = folderPaths.map((folderPath) => ({
     folderPath,
@@ -1942,7 +2975,7 @@ function App() {
 
   return (
     <div className={`app-shell ${theme === "dark" ? "theme-dark" : ""}`}>
-      <aside className={`sidebar ${mobileOpen ? "sidebar-open" : ""}`}>
+      <aside className={`sidebar ${mobileOpen ? "sidebar-open" : ""} ${sidebarHeaderCollapsed ? "sidebar-header-collapsed" : ""}`}>
         <div className="brand-row">
           <div className="brand-mark" aria-hidden="true">
             <span />
@@ -1950,6 +2983,17 @@ function App() {
             <span />
           </div>
           <span className="brand-name">crossvia</span>
+          <button
+            type="button"
+            className="icon-button sidebar-navigation-toggle"
+            title={sidebarHeaderCollapsed ? t.expandNavigation : t.collapseNavigation}
+            aria-label={sidebarHeaderCollapsed ? t.expandNavigation : t.collapseNavigation}
+            aria-expanded={!sidebarHeaderCollapsed}
+            aria-controls="main-nav"
+            onClick={() => setSidebarHeaderCollapsed((collapsed) => !collapsed)}
+          >
+            <ChevronDown className="sidebar-navigation-toggle-icon" size={17} />
+          </button>
           <button
             className="icon-button sidebar-close"
             aria-label={t.hideMenu}
@@ -2093,7 +3137,7 @@ function App() {
             </button>
           </form>
         )}
-        <nav className="main-nav" aria-label={t.mainNavigation}>
+        <nav className="main-nav" id="main-nav" aria-label={t.mainNavigation}>
           <button
             className={`nav-item ${view === "notes" ? "nav-active" : ""}`}
             onClick={() => {
@@ -2135,6 +3179,16 @@ function App() {
           >
             <BarChart3 size={17} />
             <span>{t.statistics}</span>
+          </button>
+          <button
+            className={`nav-item ${view === "budget" ? "nav-active" : ""}`}
+            onClick={() => {
+              setView("budget");
+              setMobileOpen(false);
+            }}
+          >
+            <WalletCards size={17} />
+            <span>{t.budget}</span>
           </button>
         </nav>
         <div className="sidebar-divider" />
@@ -2298,6 +3352,13 @@ function App() {
                   <button
                     className="folder-label"
                     aria-expanded={!collapsed}
+                    draggable={folder !== "Unfiled" && folder !== "Sans dossier"}
+                    onDragStart={(event) => {
+                      event.stopPropagation();
+                      event.dataTransfer.setData("application/x-crossvia-folder", folder);
+                      event.dataTransfer.effectAllowed = "move";
+                    }}
+                    onDragEnd={() => setDragOverFolder(null)}
                     onClick={() =>
                       setCollapsedFolders((current) =>
                         collapsed
@@ -2515,11 +3576,13 @@ function App() {
                   ? t.projects
                   : view === "graph"
                     ? t.graph
-                    : t.statistics}
+                    : view === "statistics"
+                      ? t.statistics
+                      : t.budget}
             </strong>
           </div>
           <div className="topbar-actions">
-            {view === "projects" && (
+            {(view === "projects" || view === "budget") && (
               <label className="currency-control">
                 <span>{t.currency}</span>
                 <select
@@ -2664,9 +3727,86 @@ function App() {
                   </div>
                   <div className="markdown-workbench">
                     <section className="markdown-source-pane">
-                      <label className="markdown-pane-label" htmlFor={`markdown-${selectedNote.id}`}>
-                        {t.markdown}
-                      </label>
+                      <div className="markdown-source-toolbar">
+                        <label className="markdown-pane-label" htmlFor={`markdown-${selectedNote.id}`}>
+                          {t.markdown}
+                        </label>
+                        <button
+                          type="button"
+                          className="note-investment-trigger"
+                          aria-expanded={noteFinanceFormOpen}
+                          onClick={() => {
+                            const linkedProject = workspace.projects.find((project) => projectNoteIds(project).includes(selectedNote.id));
+                            const titleProject = workspace.projects.find((project) => project.name.toLocaleLowerCase() === selectedNote.title.toLocaleLowerCase());
+                            setNoteFinanceDraft((current) => ({
+                              ...current,
+                              projectId: linkedProject?.id ?? titleProject?.id ?? "__create_from_note__",
+                              startMonth: monthKeyOffset(0),
+                            }));
+                            setNoteFinanceFormOpen((open) => !open);
+                          }}
+                        >
+                          <WalletCards size={13} />
+                          {t.financeCommandButton}
+                        </button>
+                      </div>
+                      {noteFinanceFormOpen && (
+                        <form className="note-investment-form" onSubmit={addNoteFinanceCommand}>
+                          <label>
+                            <span>{t.financeCommandType}</span>
+                            <select value={noteFinanceDraft.kind} onChange={(event) => setNoteFinanceDraft((current) => ({ ...current, kind: event.target.value as NoteFinanceKind }))}>
+                              <option value="revenue">{t.financeRevenue}</option>
+                              <option value="expense">{t.financeExpense}</option>
+                              <option value="investment">{t.financeInvestment}</option>
+                              <option value="debt">{t.financeLiability}</option>
+                            </select>
+                          </label>
+                          <label>
+                            <span>{t.investmentProject}</span>
+                            <select value={noteFinanceDraft.projectId} onChange={(event) => setNoteFinanceDraft((current) => ({ ...current, projectId: event.target.value }))} required>
+                              {!workspace.projects.some((project) => project.name.toLocaleLowerCase() === selectedNote.title.toLocaleLowerCase()) && (
+                                <option value="__create_from_note__">{t.investmentCreateProject}: {selectedNote.title || t.untitled}</option>
+                              )}
+                              {workspace.projects.map((project) => <option key={project.id} value={project.id}>{project.name}</option>)}
+                            </select>
+                          </label>
+                          <label>
+                            <span>{t.financeCommandLabel}</span>
+                            <input value={noteFinanceDraft.label} onChange={(event) => setNoteFinanceDraft((current) => ({ ...current, label: event.target.value }))} required />
+                          </label>
+                          <label>
+                            <span>{noteFinanceDraft.kind === "investment" ? t.investmentAmount : noteFinanceDraft.kind === "debt" ? t.budgetDebtBalance : t.amount}</span>
+                            <input type="number" min="0.01" step="0.01" value={noteFinanceDraft.amount} onChange={(event) => setNoteFinanceDraft((current) => ({ ...current, amount: event.target.value }))} required />
+                          </label>
+                          {noteFinanceDraft.kind !== "debt" && <label>
+                            <span>{t.budgetTaxBasis}</span>
+                            <select value={noteFinanceDraft.amountBasis} onChange={(event) => setNoteFinanceDraft((current) => ({ ...current, amountBasis: event.target.value as BudgetTaxMode }))}>
+                              <option value="ht">{t.budgetHt}</option>
+                              <option value="ttc">{t.budgetTtc} ({vatRate}%)</option>
+                            </select>
+                          </label>}
+                          {(noteFinanceDraft.kind === "expense" || noteFinanceDraft.kind === "revenue") && <label>
+                            <span>{t.frequency}</span>
+                            <select value={noteFinanceDraft.frequency} onChange={(event) => setNoteFinanceDraft((current) => ({ ...current, frequency: event.target.value as NonNullable<Entry["frequency"]> }))}>
+                              <option value="one-time">{t.oneTime}</option>
+                              <option value="monthly">{t.monthly}</option>
+                              <option value="annual">{t.annual}</option>
+                            </select>
+                          </label>}
+                          {noteFinanceDraft.kind === "investment" && <>
+                            <label><span>{t.usefulLife}</span><input type="number" min="1" step="1" value={noteFinanceDraft.usefulLifeMonths} onChange={(event) => setNoteFinanceDraft((current) => ({ ...current, usefulLifeMonths: event.target.value }))} required /></label>
+                            <label><span>{t.investmentStart}</span><input type="month" value={noteFinanceDraft.startMonth} onChange={(event) => setNoteFinanceDraft((current) => ({ ...current, startMonth: event.target.value }))} required /></label>
+                          </>}
+                          {noteFinanceDraft.kind === "debt" && <>
+                            <label><span>{t.budgetDebtPayment}</span><input type="number" min="0" step="0.01" value={noteFinanceDraft.monthlyPayment} onChange={(event) => setNoteFinanceDraft((current) => ({ ...current, monthlyPayment: event.target.value }))} /></label>
+                            <label><span>{t.budgetDebtRate}</span><input type="number" min="0" step="0.01" value={noteFinanceDraft.annualRate} onChange={(event) => setNoteFinanceDraft((current) => ({ ...current, annualRate: event.target.value }))} /></label>
+                          </>}
+                          <div className="note-investment-form-actions">
+                            <button className="secondary-button" type="button" onClick={() => setNoteFinanceFormOpen(false)}>{t.cancel}</button>
+                            <button className="primary-button" type="submit"><Plus size={14} />{t.financeCommandSubmit}</button>
+                          </div>
+                        </form>
+                      )}
                       <div className="markdown-input-wrap">
                         <textarea
                           ref={markdownInput}
@@ -2722,7 +3862,7 @@ function App() {
                                 onMouseDown={(event) => event.preventDefault()}
                                 onClick={() => insertCompletion(item)}
                               >
-                                {completion.kind === "person" ? <Users size={14} /> : completion.kind === "finance" ? <WalletCards size={14} /> : <FileText size={14} />}
+                                {completion.kind === "person" ? <Users size={14} /> : completion.kind === "finance" ? <WalletCards size={14} /> : item.kind === "folder" ? <Folder size={14} /> : <FileText size={14} />}
                                 <span>{item.label}</span>
                                 <small>{item.detail}</small>
                               </button>
@@ -2752,6 +3892,7 @@ function App() {
                                     );
                                   }}
                                 >
+                                  <FileText size={13} aria-hidden="true" />
                                   {children}
                                 </a>
                               ) : href?.startsWith("https://crossvia.local/team/") ? (
@@ -2765,6 +3906,17 @@ function App() {
                                     setView("projects");
                                   }}
                                 >
+                                  <Folder size={13} aria-hidden="true" />
+                                  {children}
+                                </a>
+                              ) : href?.startsWith("https://crossvia.local/folder/") ? (
+                                <a
+                                  href={href}
+                                  onClick={(event) => {
+                                    event.preventDefault();
+                                    openLinkedFolder(decodeURIComponent(href.slice("https://crossvia.local/folder/".length)));
+                                  }}
+                                >
                                   {children}
                                 </a>
                               ) : (
@@ -2774,9 +3926,10 @@ function App() {
                               ),
                           }}
                         >
-                          {notePreviewMarkdown(selectedNote.content, workspace.notes, workspace.projects)}
+                          {notePreviewMarkdown(selectedNote.id, selectedNote.content, workspace.notes, folderPaths, workspace.projects, locale, workspace.settings.currency)}
                         </ReactMarkdown>
                       </div>
+                      {noteInvestmentNeedsProject && <p className="finance-command-hint" role="status">{t.financeProjectHint}</p>}
                     </section>
                   </div>
                 </article>
@@ -2930,7 +4083,13 @@ function App() {
                 <div className="statistics-metric"><span>{t.notes}</span><strong>{workspace.notes.length}</strong></div>
                 <div className="statistics-metric"><span>{t.statisticsNoteLinks}</span><strong>{statisticsLinks.size}</strong></div>
                 <div className="statistics-metric"><span>{t.statisticsFolders}</span><strong>{folderPaths.length}</strong></div>
-                <div className="statistics-metric"><span>{t.statisticsLinkedNotes}</span><strong>{connectedNoteCount}</strong></div>
+                <div className="statistics-metric statistics-linked-metric">
+                  <span>{t.statisticsLinkedNotes}</span>
+                  <strong>{connectedNoteCount}</strong>
+                  <div className="statistics-coverage" role="meter" aria-label={t.statisticsLinkedNotes} aria-valuemin={0} aria-valuemax={Math.max(1, workspace.notes.length)} aria-valuenow={connectedNoteCount}>
+                    <span style={{ width: `${workspace.notes.length ? connectedNoteCount / workspace.notes.length * 100 : 0}%` }} />
+                  </div>
+                </div>
               </div>
               <div className="statistics-grid">
                 <section className="statistics-section">
@@ -2945,10 +4104,18 @@ function App() {
                       key={entry.note.id}
                       onClick={() => { setSelectedNoteId(entry.note.id); setView("notes"); }}
                     >
-                      <span>{entry.note.title}</span>
-                      <span>{entry.connections} {entry.connections === 1 ? t.statisticsLinkSingular : t.statisticsLinks}</span>
+                      <span className="statistics-note-title">{entry.note.title}</span>
+                      <span className="statistics-note-count">{entry.connections} {entry.connections === 1 ? t.statisticsLinkSingular : t.statisticsLinks}</span>
+                      <span className="statistics-note-bar" aria-hidden="true"><span style={{ width: `${entry.connections / maxNoteConnections * 100}%` }} /></span>
                     </button>
-                  )) : <p className="statistics-empty">{t.statisticsNoConnected}</p>}
+                  )) : (
+                    <div className="statistics-empty-state">
+                      <p>{t.statisticsNoConnected}</p>
+                      <button type="button" className="statistics-empty-action" onClick={() => setView("graph")}>
+                        <Network size={14} />{t.statisticsOpenGraph}<ArrowUpRight size={13} />
+                      </button>
+                    </div>
+                  )}
                 </section>
                 <section className="statistics-section">
                   <div className="statistics-section-heading">
@@ -2957,9 +4124,9 @@ function App() {
                   </div>
                   {rootNoteCount > 0 && (
                     <div className="statistics-folder-row">
-                      <span className="statistics-folder-name"><Folder size={14} />{t.unfiled}</span>
+                      <span className="statistics-folder-name"><Folder size={14} style={{ color: folderColor("Unfiled") }} />{t.unfiled}</span>
                       <span className="statistics-folder-count">{rootNoteCount} {rootNoteCount === 1 ? t.statisticsNoteSingular : t.notes}</span>
-                      <div className="statistics-bar"><span style={{ width: `${Math.max(5, rootNoteCount / Math.max(rootNoteCount, ...folderStatistics.map((folder) => folder.noteCount), 1) * 100)}%` }} /></div>
+                      <div className="statistics-bar"><span style={{ width: `${Math.max(5, rootNoteCount / Math.max(rootNoteCount, ...folderStatistics.map((folder) => folder.noteCount), 1) * 100)}%`, backgroundColor: folderColor("Unfiled") }} /></div>
                     </div>
                   )}
                   {folderStatistics.length ? folderStatistics.map((folder) => (
@@ -2968,11 +4135,383 @@ function App() {
                         <Folder size={14} style={{ color: folderColor(folder.folderPath) }} />{folder.folderPath}
                       </span>
                       <span className="statistics-folder-count">{folder.noteCount} {folder.noteCount === 1 ? t.statisticsNoteSingular : t.notes}</span>
-                      <div className="statistics-bar"><span style={{ width: `${folder.noteCount ? Math.max(5, folder.noteCount / Math.max(rootNoteCount, ...folderStatistics.map((item) => item.noteCount), 1) * 100) : 0}%` }} /></div>
+                      <div className="statistics-bar"><span style={{ width: `${folder.noteCount ? Math.max(5, folder.noteCount / Math.max(rootNoteCount, ...folderStatistics.map((item) => item.noteCount), 1) * 100) : 0}%`, backgroundColor: folderColor(folder.folderPath) }} /></div>
                     </div>
                   )) : rootNoteCount === 0 && <p className="statistics-empty">{t.statisticsNoFolders}</p>}
                 </section>
               </div>
+            </section>
+          )}
+
+          {view === "budget" && (
+            <section className="budget-page page-enter">
+              <div className="page-heading-row">
+                <div>
+                  <p className="eyebrow">{t.budgetEyebrow}</p>
+                  <h1>{t.budget}</h1>
+                  <p className="page-subtitle">{t.budgetSubtitle}</p>
+                </div>
+                <div className="budget-filters">
+                  <SlidersHorizontal size={15} aria-hidden="true" />
+                  <label>
+                    <span>{t.investmentProject}</span>
+                    <select value={budgetProjectFilter} onChange={(event) => setBudgetProjectFilter(event.target.value)}>
+                      <option value="all">{t.budgetFilterProject}</option>
+                      {workspace.projects.map((project) => <option key={project.id} value={project.id}>{project.name}</option>)}
+                    </select>
+                  </label>
+                  <label>
+                    <span>{t.budgetFilterCategory}</span>
+                    <select value={budgetCategoryFilter} onChange={(event) => setBudgetCategoryFilter(event.target.value)}>
+                      <option value="all">{t.budgetFilterType}</option>
+                      {Object.entries(budgetCategoryLabel).map(([category, label]) => <option key={category} value={category}>{label}</option>)}
+                    </select>
+                  </label>
+                  <label>
+                    <span>{t.budgetTaxMode}</span>
+                    <select value={budgetTaxMode} onChange={(event) => setBudgetTaxMode(event.target.value as BudgetTaxMode)}>
+                      <option value="ht">{t.budgetHt}</option>
+                      <option value="ttc">{t.budgetTtc} ({vatRate}%)</option>
+                    </select>
+                  </label>
+                  <label>
+                    <span>{t.budgetFilterFolder}</span>
+                    <select value={budgetFolderFilter} onChange={(event) => {
+                      setBudgetFolderFilter(event.target.value);
+                      setBudgetNoteFilter("all");
+                    }}>
+                      <option value="all">{t.budgetAllFolders}</option>
+                      <option value="__unfiled__">{t.unfiled}</option>
+                      {folderPaths.map((folder) => <option key={folder} value={folder}>{folder}</option>)}
+                    </select>
+                  </label>
+                  <label>
+                    <span>{t.budgetFilterNote}</span>
+                    <select value={budgetNoteFilter} onChange={(event) => setBudgetNoteFilter(event.target.value)}>
+                      <option value="all">{t.budgetAllNotes}</option>
+                      {budgetNotesInFolder.map((note) => <option key={note.id} value={note.id}>{note.title} · {note.folder}</option>)}
+                    </select>
+                  </label>
+                  <label>
+                    <span>{t.budgetHorizon}</span>
+                    <span className="budget-period-controls">
+                      <input
+                        type="number"
+                        min="1"
+                        max={budgetHorizonUnit === "month" ? 120 : 10}
+                        step="1"
+                        value={budgetHorizon}
+                        aria-label={t.budgetHorizon}
+                        onChange={(event) => {
+                          const maximum = budgetHorizonUnit === "month" ? 120 : 10;
+                          const amount = Number(event.target.value);
+                          if (Number.isFinite(amount)) setBudgetHorizon(Math.min(maximum, Math.max(1, Math.floor(amount))));
+                        }}
+                      />
+                      <select value={budgetHorizonUnit} aria-label={t.budgetUnit} onChange={(event) => {
+                        const unit = event.target.value as BudgetHorizonUnit;
+                        const maximum = unit === "month" ? 120 : 10;
+                        setBudgetHorizonUnit(unit);
+                        setBudgetHorizon((current) => Math.min(current, maximum));
+                      }}>
+                        <option value="month">{t.budgetMonthsUnit}</option>
+                        <option value="year">{t.budgetYears}</option>
+                      </select>
+                      <select value={budgetGranularity} aria-label={t.budgetGranularity} onChange={(event) => setBudgetGranularity(event.target.value as BudgetGranularity)}>
+                        <option value="day">{t.budgetDailyOption}</option>
+                        <option value="month">{t.monthly}</option>
+                      </select>
+                    </span>
+                  </label>
+                  <button type="button" className="icon-button" title={t.resetFilters} aria-label={t.resetFilters} onClick={() => { setBudgetProjectFilter("all"); setBudgetCategoryFilter("all"); setBudgetFolderFilter("all"); setBudgetNoteFilter("all"); setBudgetTaxMode("ht"); setBudgetHorizon(12); setBudgetHorizonUnit("month"); setBudgetGranularity("month"); }}><RotateCcw size={14} /></button>
+                </div>
+              </div>
+              <section className="budget-treasury" aria-label={t.budgetOpeningBalance}>
+                <label>
+                  <span>{t.budgetOpeningBalance}</span>
+                  <span className="budget-treasury-input">
+                    <span>{workspace.settings.currency}</span>
+                    <input
+                      type="number"
+                      step="0.01"
+                      value={workspace.settings.openingBalance ?? 0}
+                      aria-label={t.budgetOpeningBalance}
+                      onChange={(event) => {
+                        const amount = Number(event.target.value);
+                        setWorkspace((current) => ({
+                          ...current,
+                          settings: { ...current.settings, openingBalance: amount },
+                        }));
+                      }}
+                    />
+                  </span>
+                </label>
+                <div className={`budget-treasury-closing ${budgetClosingBalance < 0 ? "budget-negative" : "budget-positive"}`} aria-live="polite">
+                  <span>{t.budgetClosingBalance}</span>
+                  <strong>{formatMoney(budgetClosingBalance)}</strong>
+                </div>
+                <label>
+                  <span>{t.budgetTaxRate}</span>
+                  <span className="budget-treasury-input">
+                    <input
+                      type="number"
+                      min="0"
+                      max="100"
+                      step="0.1"
+                      value={vatRate}
+                      aria-label={t.budgetTaxRate}
+                      onChange={(event) => {
+                        const amount = Number(event.target.value);
+                        if (!Number.isFinite(amount)) return;
+                        setWorkspace((current) => ({
+                          ...current,
+                          settings: { ...current.settings, vatRate: Math.min(100, Math.max(0, amount)) },
+                        }));
+                      }}
+                    />
+                    <span>%</span>
+                  </span>
+                </label>
+                <p>{t.budgetTreasuryNote}</p>
+                <p>{t.budgetTaxNote}</p>
+              </section>
+              <div className="budget-summary statistics-summary">
+                <div className="statistics-metric"><span>{t.budgetRevenue}</span><strong>{formatMoney(budgetTotals.revenue)}</strong></div>
+                <div className="statistics-metric"><span>{t.budgetSpending}</span><strong>{formatMoney(budgetTotals.spending)}</strong></div>
+                <div className={`statistics-metric ${budgetTotals.revenue - budgetTotals.spending < 0 ? "budget-negative" : "budget-positive"}`}><span>{t.budgetNet}</span><strong>{formatMoney(budgetTotals.revenue - budgetTotals.spending)}</strong></div>
+                <div className="statistics-metric"><span>{t.budgetPayroll}</span><strong>{formatMoney(budgetPayrollTotal)}</strong></div>
+                <div className="statistics-metric"><span>{t.budgetAssets}</span><strong>{formatMoney(budgetRemainingValue)}</strong></div>
+                <div className="statistics-metric"><span>{t.budgetLiabilities}</span><strong>{formatMoney(budgetLiabilityTotal)}</strong></div>
+                <div className={`statistics-metric ${budgetRemainingValue - budgetLiabilityTotal < 0 ? "budget-negative" : "budget-positive"}`}><span>{t.budgetNetAssets}</span><strong>{formatMoney(budgetRemainingValue - budgetLiabilityTotal)}</strong></div>
+              </div>
+              <section className="budget-panel investment-manager">
+                <div className="budget-panel-heading">
+                  <div>
+                    <h2>{t.investments}</h2>
+                    <p>{t.investmentNote}</p>
+                  </div>
+                </div>
+                <form className="budget-investment-form" onSubmit={addInvestment}>
+                  <label>
+                    <span>{t.investmentLabel}</span>
+                    <input value={investmentDraft.label} onChange={(event) => setInvestmentDraft((current) => ({ ...current, label: event.target.value }))} placeholder={t.investmentLabel} required disabled={!workspace.projects.length} />
+                  </label>
+                  <label>
+                    <span>{t.investmentProject}</span>
+                    <select value={investmentDraft.projectId} onChange={(event) => setInvestmentDraft((current) => ({ ...current, projectId: event.target.value }))} required disabled={!workspace.projects.length}>
+                      <option value="">{t.investmentProject}</option>
+                      {workspace.projects.map((project) => <option key={project.id} value={project.id}>{project.name}</option>)}
+                    </select>
+                  </label>
+                  <label>
+                    <span>{t.investmentAmount}</span>
+                    <input type="number" min="0.01" step="0.01" value={investmentDraft.amount} onChange={(event) => setInvestmentDraft((current) => ({ ...current, amount: event.target.value }))} placeholder="0.00" required disabled={!workspace.projects.length} />
+                  </label>
+                  <label>
+                    <span>{t.usefulLife}</span>
+                    <input type="number" min="1" step="1" value={investmentDraft.usefulLifeMonths} onChange={(event) => setInvestmentDraft((current) => ({ ...current, usefulLifeMonths: event.target.value }))} required disabled={!workspace.projects.length} />
+                  </label>
+                  <label>
+                    <span>{t.investmentStart}</span>
+                    <input type="month" value={investmentDraft.startMonth} onChange={(event) => setInvestmentDraft((current) => ({ ...current, startMonth: event.target.value }))} required disabled={!workspace.projects.length} />
+                  </label>
+                  <button className="primary-button" type="submit" disabled={!workspace.projects.length}><Plus size={15} />{t.addInvestment}</button>
+                </form>
+                {investmentRows.length ? (
+                  <div className="investment-list">
+                    {investmentRows.map(({ project, investment, monthlyAmount, amortizedAmount, remainingValue }) => (
+                      <article className="investment-row" key={investment.id}>
+                        <div className="investment-row-heading">
+                          <div>
+                            <strong>{investment.label}</strong>
+                            <span>{project.icon ?? "📁"} {project.name}</span>
+                          </div>
+                          <button type="button" className="icon-button mini-icon" title={`${t.removeInvestment}: ${investment.label}`} aria-label={`${t.removeInvestment}: ${investment.label}`} onClick={() => removeInvestment(project.id, investment.id)}><Trash2 size={14} /></button>
+                        </div>
+                        <div className="investment-values">
+                          <div><span>{t.investmentAmount}</span><strong>{formatMoney(investment.amount)}</strong></div>
+                          <div><span>{t.monthlyAmortization}</span><strong>{formatMoney(monthlyAmount)}</strong></div>
+                          <div><span>{t.remainingValue}</span><strong>{formatMoney(remainingValue)}</strong></div>
+                        </div>
+                        <div className="investment-progress" role="img" aria-label={`${t.amortizedValue}: ${formatMoney(amortizedAmount)} / ${formatMoney(investment.amount)}`}>
+                          <span style={{ width: `${amortizedAmount / investment.amount * 100}%` }} />
+                        </div>
+                        <div className="investment-row-footer">
+                          <span>{t.amortizedValue}: {formatMoney(amortizedAmount)}</span>
+                          <span>{t.usefulLife}: {investment.usefulLifeMonths}</span>
+                          <span>{t.investmentStart}: {new Intl.DateTimeFormat(locale === "fr" ? "fr-FR" : "en-US", { month: "short", year: "numeric" }).format(new Date(Number(investment.startMonth.slice(0, 4)), Number(investment.startMonth.slice(5, 7)) - 1, 1))}</span>
+                        </div>
+                      </article>
+                    ))}
+                  </div>
+                ) : <p className="budget-empty">{workspace.projects.length ? t.noInvestments : t.budgetNoProjects}</p>}
+              </section>
+              <div className="budget-grid">
+                <section className="budget-panel budget-chart-panel">
+                  <div className="budget-panel-heading">
+                    <div>
+                      <h2>{budgetDaily ? t.budgetDaily : t.budgetMonthly}</h2>
+                      <p>{budgetDaily ? t.budgetDailyNote : t.budgetMonthlyNote}</p>
+                      <small className="budget-chart-range">{budgetDateRange}</small>
+                    </div>
+                    <div className="budget-legend">
+                      <span><i className="budget-legend-revenue" />{t.budgetRevenueSeries}</span>
+                      <span><i className="budget-legend-spending" />{t.budgetSpendingSeries}</span>
+                      <span><i className="budget-legend-amortization" />{t.budgetAmortization}</span>
+                      <span><i className="budget-legend-cumulative" />{t.budgetCumulativeNet}</span>
+                    </div>
+                  </div>
+                  <div className="budget-chart-scroll">
+                    <svg className="budget-chart" style={{ width: `${budgetChartWidth}px`, maxWidth: "none" }} viewBox={`0 0 ${budgetChartWidth} 230`} role="img" aria-labelledby="budget-chart-title budget-chart-description">
+                      <title id="budget-chart-title">{budgetDaily ? t.budgetDaily : t.budgetMonthly}</title>
+                      <desc id="budget-chart-description">{budgetDaily ? t.budgetDailyNote : t.budgetMonthlyNote}</desc>
+                      {budgetFlowTicks.map(({ y, value }, tickIndex) => (
+                        <g key={`flow-tick-${tickIndex}`}>
+                          <line x1={budgetChartLeft} x2={budgetChartRight} y1={y} y2={y} className="budget-gridline" />
+                          <text x={budgetChartLeft - 7} y={y + 3} className="budget-axis-label budget-axis-label-left">{formatAxisMoney(value)}</text>
+                        </g>
+                      ))}
+                      {budgetCumulativeTicks.map(({ y, value }, tickIndex) => (
+                        <text key={`cumulative-tick-${tickIndex}`} x={budgetChartRight + 7} y={y + 3} className="budget-axis-label budget-axis-label-right">{formatAxisMoney(value)}</text>
+                      ))}
+                      <line x1={budgetChartLeft} x2={budgetChartRight} y1={budgetCumulativeY(0)} y2={budgetCumulativeY(0)} className="budget-zero-line" />
+                      {budgetViewForecast.map((month, monthIndex) => {
+                        const x = budgetChartLeft + monthIndex * budgetChartStep + (budgetChartStep - budgetChartGroupWidth) / 2;
+                        const revenueHeight = month.revenue / budgetMaxMonthly * 135;
+                        const spendingHeight = month.spending / budgetMaxMonthly * 135;
+                        const amortizationHeight = month.amortization / budgetMaxMonthly * 135;
+                        return (
+                          <g
+                            key={`${budgetMonths[monthIndex]}-${monthIndex}`}
+                            role="group"
+                            tabIndex={0}
+                            aria-label={`${budgetMonths[monthIndex]} · ${t.budgetRevenueSeries}: ${formatMoney(month.revenue)} · ${t.budgetSpendingSeries}: ${formatMoney(month.spending)}`}
+                            onMouseEnter={() => setBudgetHoveredIndex(monthIndex)}
+                            onMouseLeave={() => setBudgetHoveredIndex(null)}
+                            onFocus={() => setBudgetHoveredIndex(monthIndex)}
+                            onBlur={() => setBudgetHoveredIndex(null)}
+                          >
+                            <rect x={x} y={167 - revenueHeight} width={budgetChartBarWidth} height={revenueHeight} rx="2" className="budget-bar-revenue">
+                              <title>{`${budgetMonths[monthIndex]} · ${t.budgetRevenueSeries}: ${formatMoney(month.revenue)}`}</title>
+                            </rect>
+                            <rect x={x + budgetChartBarWidth + 4} y={167 - spendingHeight} width={budgetChartBarWidth} height={spendingHeight} rx="2" className="budget-bar-spending">
+                              <title>{`${budgetMonths[monthIndex]} · ${t.budgetSpendingSeries}: ${formatMoney(month.spending)}`}</title>
+                            </rect>
+                            <rect x={x + (budgetChartBarWidth + 4) * 2} y={167 - amortizationHeight} width={budgetChartBarWidth} height={amortizationHeight} rx="2" className="budget-bar-amortization">
+                              <title>{`${budgetMonths[monthIndex]} · ${t.budgetAmortization}: ${formatMoney(month.amortization)}`}</title>
+                            </rect>
+                            {monthIndex % budgetChartLabelEvery === 0 && <text x={x + budgetChartGroupWidth / 2} y="196" className="budget-month-label">{budgetMonths[monthIndex]}</text>}
+                          </g>
+                        );
+                      })}
+                      <path d={budgetCumulativePath} className="budget-cumulative-line" />
+                      {budgetCumulativePoints.map((point) => (
+                        <circle
+                          key={point.monthIndex}
+                          cx={point.x}
+                          cy={budgetCumulativeY(point.value)}
+                          r="3"
+                          className="budget-cumulative-point"
+                          tabIndex={0}
+                          aria-label={`${budgetMonths[point.monthIndex]} · ${t.budgetCumulativeNet}: ${formatMoney(point.value)}`}
+                          onMouseEnter={() => setBudgetHoveredIndex(point.monthIndex)}
+                          onMouseLeave={() => setBudgetHoveredIndex(null)}
+                          onFocus={() => setBudgetHoveredIndex(point.monthIndex)}
+                          onBlur={() => setBudgetHoveredIndex(null)}
+                        >
+                          <title>{`${budgetMonths[point.monthIndex]} · ${t.budgetCumulativeNet}: ${formatMoney(point.value)}`}</title>
+                        </circle>
+                      ))}
+                    </svg>
+                  </div>
+                  <div className="budget-chart-readout" role="status" aria-live="polite">
+                    {budgetHoveredMonth && budgetHoveredIndex !== null ? (
+                      <>
+                        <strong>{budgetMonths[budgetHoveredIndex]}</strong>
+                        <span>{t.budgetRevenueSeries} {formatMoney(budgetHoveredMonth.revenue)}</span>
+                        <span>{t.budgetSpendingSeries} {formatMoney(budgetHoveredMonth.spending)}</span>
+                        <span>{t.budgetAmortization} {formatMoney(budgetHoveredMonth.amortization)}</span>
+                        <span>{t.budgetCumulativeNet} {formatMoney(budgetHoveredCumulative ?? openingBalance)}</span>
+                      </>
+                    ) : <span>{t.budgetChartHoverHint}</span>}
+                  </div>
+                  {budgetActiveProjects === 0 && <p className="budget-empty">{t.budgetNoBudget}</p>}
+                </section>
+                <section className="budget-panel budget-project-panel">
+                  <div className="budget-panel-heading">
+                    <div>
+                      <h2>{t.budgetByProject}</h2>
+                      <p>{formatMoney(budgetTotals.revenue)} {t.budgetRevenueSeries.toLocaleLowerCase(locale)} · {formatMoney(budgetTotals.spending)} {t.budgetSpendingSeries.toLocaleLowerCase(locale)}</p>
+                    </div>
+                  </div>
+                  {budgetProjects.length ? (
+                    <div className="budget-project-list">
+                      {budgetProjects.map(({ project, revenue, spending, net }) => (
+                        <div className="budget-project-row" key={project.id}>
+                          <div className="budget-project-meta">
+                            <span>{project.icon ?? "📁"} {project.name}</span>
+                            <strong className={net < 0 ? "budget-negative" : "budget-positive"}>{formatMoney(net)}</strong>
+                          </div>
+                          <div className="budget-project-track" aria-label={`${t.budgetRevenueSeries}: ${formatMoney(revenue)}, ${t.budgetSpendingSeries}: ${formatMoney(spending)}`}>
+                            <span className="budget-project-revenue" style={{ width: `${revenue / budgetMaxProject * 100}%` }} />
+                            <span className="budget-project-spending" style={{ width: `${spending / budgetMaxProject * 100}%` }} />
+                          </div>
+                          <div className="budget-project-values">
+                            <span>{t.budgetRevenueSeries} {formatMoney(revenue)}</span>
+                            <span>{t.budgetSpendingSeries} {formatMoney(spending)}</span>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  ) : <p className="budget-empty">{t.budgetNoProjects}</p>}
+                </section>
+              </div>
+              <section className="budget-panel budget-debt-panel">
+                <div className="budget-panel-heading">
+                  <div>
+                    <h2>{t.budgetLiabilities}</h2>
+                    <p>{t.budgetDebtBalance} · {t.budgetDebtPayment} · {t.budgetDebtRate}</p>
+                  </div>
+                </div>
+                <form className="budget-liability-form" onSubmit={addLiability}>
+                  <label><span>{t.budgetDebtName}</span><input value={liabilityDraft.label} onChange={(event) => setLiabilityDraft((current) => ({ ...current, label: event.target.value }))} required disabled={!workspace.projects.length} /></label>
+                  <label><span>{t.investmentProject}</span><select value={liabilityDraft.projectId} onChange={(event) => setLiabilityDraft((current) => ({ ...current, projectId: event.target.value }))} required disabled={!workspace.projects.length || Boolean(editingLiabilityId)}><option value="">{t.investmentProject}</option>{workspace.projects.map((project) => <option key={project.id} value={project.id}>{project.name}</option>)}</select></label>
+                  <label><span>{t.budgetDebtBalance}</span><input type="number" min="0.01" step="0.01" value={liabilityDraft.balance} onChange={(event) => setLiabilityDraft((current) => ({ ...current, balance: event.target.value }))} required disabled={!workspace.projects.length} /></label>
+                  <label><span>{t.budgetDebtPayment}</span><input type="number" min="0" step="0.01" value={liabilityDraft.monthlyPayment} onChange={(event) => setLiabilityDraft((current) => ({ ...current, monthlyPayment: event.target.value }))} disabled={!workspace.projects.length} /></label>
+                  <label><span>{t.budgetDebtRate}</span><input type="number" min="0" step="0.01" value={liabilityDraft.annualRate} onChange={(event) => setLiabilityDraft((current) => ({ ...current, annualRate: event.target.value }))} disabled={!workspace.projects.length} /></label>
+                  <label><span>{t.budgetLinkNote}</span><select value={liabilityDraft.linkedNoteId} onChange={(event) => setLiabilityDraft((current) => ({ ...current, linkedNoteId: event.target.value }))}><option value="">{t.noConnections}</option>{workspace.notes.map((note) => <option key={note.id} value={note.id}>{note.title}</option>)}</select></label>
+                  <div className="budget-liability-actions"><button className="primary-button" type="submit" disabled={!workspace.projects.length}>{editingLiabilityId ? <Pencil size={14} /> : <Plus size={15} />}{editingLiabilityId ? t.budgetEditDebt : t.budgetAddDebt}</button>{editingLiabilityId && <button className="secondary-button" type="button" onClick={() => { setEditingLiabilityId(""); setLiabilityDraft((current) => ({ ...current, label: "", balance: "", monthlyPayment: "", annualRate: "", linkedNoteId: "" })); }}>{t.cancel}</button>}</div>
+                </form>
+              </section>
+              <section className="budget-panel budget-register-panel">
+                <div className="budget-panel-heading">
+                  <div><h2>{t.budgetRegister}</h2><p>{budgetRows.length} · {workspace.notes.length} {t.notes.toLocaleLowerCase(locale)}</p></div>
+                </div>
+                {budgetRows.length ? (
+                  <div className="budget-register-scroll">
+                    <table className="budget-register">
+                      <thead><tr><th>{t.budgetRegister}</th><th>{t.budgetFilterType}</th><th>{t.investmentProject}</th><th>{t.amount}</th><th>{t.budgetLinkNote}</th><th aria-label={t.remove}></th></tr></thead>
+                      <tbody>{budgetRows.map((row) => {
+                        const sourceNote = row.noteId ? workspace.notes.find((note) => note.id === row.noteId) : undefined;
+                        return <tr key={`${row.category}:${row.id}`}>
+                          <td><strong>{row.label}</strong><small>{row.detail}</small></td>
+                          <td><span className={`budget-category budget-category-${row.category}`}>{budgetCategoryLabel[row.category]}</span></td>
+                          <td><button type="button" className="budget-project-link" onClick={() => { setSelectedProjectId(row.project.id); setView("projects"); }}>{row.project.name}</button></td>
+                          <td className={row.category === "expense" || row.category === "salary" || row.category === "liability" ? "budget-negative" : "budget-positive"}>{formatMoney(row.amount)}</td>
+                          <td>{sourceNote ? <button type="button" className="budget-source-link" title={t.budgetOpenSource} onClick={() => { setSelectedNoteId(sourceNote.id); setView("notes"); }}><FileText size={13} />{sourceNote.title}</button> : <span className="budget-unlinked">{t.noConnections}</span>}</td>
+                          <td>{row.category === "liability" && (() => {
+                            const liability = row.project.liabilities?.find((item) => item.id === row.id);
+                            return liability && !liability.sourceNoteId ? <div className="budget-register-actions">
+                              <button type="button" className="icon-button mini-icon" title={`${t.budgetEditDebt}: ${row.label}`} aria-label={`${t.budgetEditDebt}: ${row.label}`} onClick={() => beginLiabilityEdit(row.project.id, liability)}><Pencil size={13} /></button>
+                              <button type="button" className="icon-button mini-icon" title={`${t.remove}: ${row.label}`} aria-label={`${t.remove}: ${row.label}`} onClick={() => removeLiability(row.project.id, row.id)}><Trash2 size={14} /></button>
+                            </div> : null;
+                          })()}</td>
+                        </tr>;
+                      })}</tbody>
+                    </table>
+                  </div>
+                ) : <p className="budget-empty">{t.budgetNoRows}</p>}
+              </section>
             </section>
           )}
 
@@ -3284,15 +4823,23 @@ function App() {
                         </div>
                                                   {selectedProject.members.map((member, index) => {
                                                     const details = projectMemberDetails(selectedProject, index);
-                                                    if (!details.salaryAmount) return null;
+                                                    if (!details.salaryAmount && !details.bonusAmount) return null;
                                                     const annualSalary = details.salaryAmount * (details.salaryFrequency === "monthly" ? 12 : 1);
                                                     return (
-                                                      <div className="ledger-row team-salary-row" key={`team-salary-${index}`}>
-                                                        <span className="ledger-icon expense" />
-                                                        <span className="ledger-label">{member} · {t.teamSalary}</span>
-                                                        <span className="ledger-frequency">{t.annual}</span>
-                                                        <span className="ledger-amount expense">−{formatMoney(annualSalary)}</span>
-                                                      </div>
+                                                      <Fragment key={`team-payroll-${index}`}>
+                                                        {details.salaryAmount > 0 && <div className="ledger-row team-salary-row">
+                                                          <span className="ledger-icon expense" />
+                                                          <span className="ledger-label">{member} · {t.teamSalary}</span>
+                                                          <span className="ledger-frequency">{t.annual}</span>
+                                                          <span className="ledger-amount expense">−{formatMoney(annualSalary)}</span>
+                                                        </div>}
+                                                        {details.bonusAmount > 0 && <div className="ledger-row team-salary-row">
+                                                          <span className="ledger-icon expense" />
+                                                          <span className="ledger-label">{member} · {t.budgetBonus}</span>
+                                                          <span className="ledger-frequency">{formatBudgetMonth(details.bonusMonth)}</span>
+                                                          <span className="ledger-amount expense">−{formatMoney(details.bonusAmount)}</span>
+                                                        </div>}
+                                                      </Fragment>
                                                     );
                                                   })}
                         {selectedProject.entries.map((entry) => editingEntryId === entry.id ? (
@@ -3450,6 +4997,8 @@ function App() {
                                   </div>
                                 </div>
                                 <label>{t.salaryAmount}<span className="member-salary-fields"><span>{workspace.settings.currency}</span><input type="number" min="0" step="0.01" value={memberEditDraft.salaryAmount} aria-label={t.salaryAmount} onChange={(event) => setMemberEditDraft((current) => ({ ...current, salaryAmount: event.target.value }))} /><select value={memberEditDraft.salaryFrequency} aria-label={t.salaryFrequency} onChange={(event) => setMemberEditDraft((current) => ({ ...current, salaryFrequency: event.target.value as MemberEditDraft["salaryFrequency"] }))}><option value="monthly">{t.monthly}</option><option value="annual">{t.annual}</option></select></span></label>
+                                <label>{t.bonusAmount}<span className="member-salary-fields"><span>{workspace.settings.currency}</span><input type="number" min="0" step="0.01" value={memberEditDraft.bonusAmount} aria-label={t.bonusAmount} onChange={(event) => setMemberEditDraft((current) => ({ ...current, bonusAmount: event.target.value }))} /></span></label>
+                                <label>{t.bonusMonth}<input type="month" value={memberEditDraft.bonusMonth} aria-label={t.bonusMonth} required={Number(memberEditDraft.bonusAmount) > 0} onChange={(event) => setMemberEditDraft((current) => ({ ...current, bonusMonth: event.target.value }))} /></label>
                                 <details className="member-note-links">
                                   <summary>{t.linkedPages} ({memberEditDraft.noteIds.length})</summary>
                                   {workspace.notes.map((note) => (
@@ -3469,10 +5018,10 @@ function App() {
                                   </span>
                                   <strong>{member}</strong>
                                   <span>{role}</span>
-                                  {details.salaryAmount > 0 && <small>{formatMoney(details.salaryAmount)} / {details.salaryFrequency === "monthly" ? t.monthly : t.annual}</small>}
+                                  {(details.salaryAmount > 0 || details.bonusAmount > 0) && <small>{details.salaryAmount > 0 ? `${formatMoney(details.salaryAmount)} / ${details.salaryFrequency === "monthly" ? t.monthly : t.annual}` : ""}{details.bonusAmount > 0 ? `${details.salaryAmount > 0 ? " · " : ""}${t.budgetBonus} ${formatMoney(details.bonusAmount)} · ${formatBudgetMonth(details.bonusMonth)}` : ""}</small>}
                                 </div>
                                 <div className="row-actions">
-                                  <button type="button" className="icon-button mini-icon" title={`${t.editMember}: ${member}`} aria-label={`${t.editMember}: ${member}`} onClick={() => { setEditingMemberIndex(index); setMemberEditDraft({ name: member, role: details.role === "Project lead" ? t.projectLead : details.role === "Contributor" ? t.contributor : details.role, salaryAmount: details.salaryAmount ? String(details.salaryAmount) : "", salaryFrequency: details.salaryFrequency, noteIds: details.noteIds, color: details.color }); }}><Pencil size={12} /></button>
+                                  <button type="button" className="icon-button mini-icon" title={`${t.editMember}: ${member}`} aria-label={`${t.editMember}: ${member}`} onClick={() => { setEditingMemberIndex(index); setMemberEditDraft({ name: member, role: details.role === "Project lead" ? t.projectLead : details.role === "Contributor" ? t.contributor : details.role, salaryAmount: details.salaryAmount ? String(details.salaryAmount) : "", salaryFrequency: details.salaryFrequency, bonusAmount: details.bonusAmount ? String(details.bonusAmount) : "", bonusMonth: details.bonusMonth, noteIds: details.noteIds, color: details.color }); }}><Pencil size={12} /></button>
                                   <button type="button" className="icon-button mini-icon" title={`${t.removeMember}: ${member}`} aria-label={`${t.removeMember}: ${member}`} onClick={() => removeMember(index)}><Trash2 size={12} /></button>
                                 </div>
                               </>
