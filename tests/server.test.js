@@ -99,6 +99,10 @@ async function main() {
   })
 
   await runTest('can disable update checks without contacting GitHub', async () => {
+    const versionResponse = await request('/api/version')
+    assert.equal(versionResponse.status, 200)
+    assert.deepEqual(versionResponse.body, { currentVersion: 'dev' })
+
     const response = await request('/api/update')
     assert.equal(response.status, 200)
     assert.deepEqual(response.body, {

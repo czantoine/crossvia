@@ -12,6 +12,7 @@ import remarkGfm from "remark-gfm";
 import {
   ArrowDownRight,
   ArrowUpRight,
+  BarChart3,
   CalendarDays,
   Check,
   ChevronDown,
@@ -43,7 +44,7 @@ import {
 import "./App.css";
 
 type Locale = "en" | "fr";
-type View = "notes" | "projects" | "graph";
+type View = "notes" | "projects" | "graph" | "statistics";
 type Theme = "light" | "dark";
 type Space = { id: string; name: string; icon: string };
 type Note = {
@@ -128,7 +129,7 @@ const emojiOptions = [
   "🌱", "🍃", "🌍", "🌊", "🌤️", "🔥", "🌙", "🌻", "🏡", "🏗️", "🤝", "🏆",
 ];
 const noteColorOptions = [
-  { value: "mint", hex: "#72b996", english: "Mint", french: "Menthe" },
+  { value: "mint", hex: "#79818a", english: "Graphite", french: "Gris graphite" },
   { value: "blue", hex: "#7195bd", english: "Blue", french: "Bleu" },
   { value: "coral", hex: "#d78a72", english: "Coral", french: "Corail" },
   { value: "yellow", hex: "#c6a755", english: "Yellow", french: "Jaune" },
@@ -173,6 +174,7 @@ const words = {
     notes: "Notes",
     projects: "Projects",
     graph: "Graph",
+    statistics: "Statistics",
     search: "Search notes...",
     yourNotes: "YOUR NOTES",
     projectPages: "PROJECT PAGES",
@@ -267,11 +269,26 @@ const words = {
     mainNavigation: "Main navigation",
     clearSearch: "Clear search",
     graphEyebrow: "YOUR IDEAS, IN CONTEXT",
+    statisticsEyebrow: "WORKSPACE AT A GLANCE",
     projectEyebrow: "FROM IDEA TO DELIVERY",
     tasksEyebrow: "MAKE IT HAPPEN",
     teamEyebrow: "WORKING TOGETHER",
     selectedPage: "Selected page",
     linkedPage: "Linked page",
+    folderHierarchy: "Folder hierarchy",
+    statisticsNoteLinks: "Note links",
+    statisticsLinkedNotes: "Linked notes",
+    statisticsFolders: "Folders",
+    statisticsTopConnected: "Most connected notes",
+    statisticsFolderBreakdown: "Folder activity",
+    statisticsNoConnected: "No linked notes yet",
+    statisticsNoFolders: "No folders yet",
+    statisticsNoteSingular: "note",
+    statisticsLinkSingular: "link",
+    statisticsLinks: "links",
+    folderDirection: "Folder link direction",
+    towardRoot: "Toward root",
+    towardNotes: "Toward notes",
     graphDescription: "Connected notes graph",
     projectLead: "Project lead",
     contributor: "Contributor",
@@ -297,7 +314,7 @@ const words = {
     moveToFolder: "Move to folder",
     unfiled: "Root",
     folderColor: "Folder color",
-    resetFolderColor: "Use inherited color",
+    resetFolderColor: "Use automatic folder color",
     noteColor: "Note color",
     deleteWorkspace: "Delete workspace",
     confirmDeleteWorkspace: "Delete workspace \"{name}\" and all of its notes? This cannot be undone.",
@@ -326,12 +343,12 @@ const words = {
     removeGroup: "Remove group",
     groupName: "Group name",
     groupQuery: "Search query",
+    filterGroup: "Filter to group",
     display: "Display",
     arrows: "Arrows",
     textFade: "Text fade threshold",
     nodeSize: "Node size",
     linkThickness: "Link thickness",
-    animateGraph: "Apply forces",
     forces: "Forces",
     centralForce: "Central force",
     repulsionForce: "Repulsion force",
@@ -352,6 +369,7 @@ const words = {
     notes: "Notes",
     projects: "Projets",
     graph: "Graphe",
+    statistics: "Statistiques",
     search: "Rechercher des notes...",
     yourNotes: "VOS NOTES",
     projectPages: "PAGES DU PROJET",
@@ -446,11 +464,26 @@ const words = {
     mainNavigation: "Navigation principale",
     clearSearch: "Effacer la recherche",
     graphEyebrow: "VOS IDÉES, EN CONTEXTE",
+    statisticsEyebrow: "VUE D’ENSEMBLE DE L’ESPACE",
     projectEyebrow: "DE L’IDÉE À LA RÉALISATION",
     tasksEyebrow: "PASSER À L’ACTION",
     teamEyebrow: "COLLABORATION",
     selectedPage: "Page sélectionnée",
     linkedPage: "Page liée",
+    folderHierarchy: "Hiérarchie des dossiers",
+    statisticsNoteLinks: "Liens entre notes",
+    statisticsLinkedNotes: "Notes reliées",
+    statisticsFolders: "Dossiers",
+    statisticsTopConnected: "Notes les plus liées",
+    statisticsFolderBreakdown: "Activité des dossiers",
+    statisticsNoConnected: "Aucun lien entre notes",
+    statisticsNoFolders: "Aucun dossier",
+    statisticsNoteSingular: "note",
+    statisticsLinkSingular: "lien",
+    statisticsLinks: "liens",
+    folderDirection: "Sens des liens de dossier",
+    towardRoot: "Vers la racine",
+    towardNotes: "Vers les notes",
     graphDescription: "Graphe des notes reliées",
     projectLead: "Responsable du projet",
     contributor: "Contributeur",
@@ -476,7 +509,7 @@ const words = {
     moveToFolder: "Déplacer vers",
     unfiled: "Racine",
     folderColor: "Couleur du dossier",
-    resetFolderColor: "Utiliser la couleur héritée",
+    resetFolderColor: "Utiliser la couleur automatique",
     noteColor: "Couleur de la note",
     deleteWorkspace: "Supprimer l’espace",
     confirmDeleteWorkspace: "Supprimer l’espace « {name} » et toutes ses notes ? Cette action est irréversible.",
@@ -505,12 +538,12 @@ const words = {
     removeGroup: "Supprimer le groupe",
     groupName: "Nom du groupe",
     groupQuery: "Recherche du groupe",
+    filterGroup: "Filtrer par groupe",
     display: "Afficher",
     arrows: "Flèches",
     textFade: "Seuil de fondu du texte",
     nodeSize: "Taille des nœuds",
     linkThickness: "Épaisseur des liens",
-    animateGraph: "Appliquer les forces",
     forces: "Forces",
     centralForce: "Force centrale",
     repulsionForce: "Force de répulsion",
@@ -716,7 +749,7 @@ function App() {
   const [view, setView] = useState<View>(() => {
     try {
       const saved = window.localStorage.getItem("crossvia-view");
-      return saved === "notes" || saved === "projects" || saved === "graph" ? saved : "notes";
+      return saved === "notes" || saved === "projects" || saved === "graph" || saved === "statistics" ? saved : "notes";
     } catch {
       return "notes";
     }
@@ -735,6 +768,7 @@ function App() {
   );
   const [dirtyNoteIds, setDirtyNoteIds] = useState<string[]>([]);
   const [retryToken, setRetryToken] = useState(0);
+  const [installedVersion, setInstalledVersion] = useState<string | null>(null);
   const [availableVersion, setAvailableVersion] = useState<string | null>(null);
   const [dismissedUpdateVersion, setDismissedUpdateVersion] = useState(() => {
     try {
@@ -845,6 +879,10 @@ function App() {
       ...workspace.notes.map((note) => note.folder),
     ].filter((folder) => folder && !isRootFolder(folder))),
   ).sort((left, right) => left.localeCompare(right));
+  const folderPaths = Array.from(new Set(folders.flatMap((folder) => {
+    const segments = folder.split("/");
+    return segments.map((_segment, index) => segments.slice(0, index + 1).join("/"));
+  }))).sort((left, right) => left.localeCompare(right));
   const sidebarFolders = view === "projects" && selectedProject
     ? Array.from(new Set(sidebarNotes.flatMap((note) => {
         if (isRootFolder(note.folder)) return [];
@@ -869,29 +907,32 @@ function App() {
     return frenchStatuses[status] ?? status;
   };
   const defaultFolderColors: Record<string, string> = {
-    "Getting started": "#72b996",
-    Operations: "#c6a755",
-    Personal: "#c7809e",
-    Studio: "#7195bd",
+    "Getting started": "#79818a",
+    Operations: "#747d87",
+    Personal: "#818790",
+    Studio: "#6d7886",
   };
-  const assignedFolderColor = (folder: string) => {
-    let ancestor = folder;
-    while (ancestor) {
-      const assigned = workspace.folderColors[ancestor];
-      if (assigned) return assigned;
-      const separator = ancestor.lastIndexOf("/");
-      if (separator < 0) break;
-      ancestor = ancestor.slice(0, separator);
-    }
-    return undefined;
-  };
-  const folderColor = (folder: string) => {
+  const assignedFolderColor = (folder: string) => workspace.folderColors[folder];
+  const nestedFolderColors = ["#667588", "#ad776a", "#a18b5c", "#718a9a", "#8c7c97"];
+  const folderColor = (folder: string): string => {
     const assigned = assignedFolderColor(folder);
     if (assigned) return assigned;
-    return defaultFolderColors[folder.split("/")[0]] ?? "#72b996";
+    const separator = folder.lastIndexOf("/");
+    if (separator < 0) return defaultFolderColors[folder] ?? "#79818a";
+    const parentPath = folder.slice(0, separator);
+    const parentColor = folderColor(parentPath);
+    const siblingFolders = folders
+      .filter((candidate) => candidate.slice(0, candidate.lastIndexOf("/")) === parentPath)
+      .sort((left, right) => left.localeCompare(right));
+    const siblingIndex = Math.max(0, siblingFolders.indexOf(folder));
+    for (let offset = 0; offset < nestedFolderColors.length; offset += 1) {
+      const color = nestedFolderColors[(siblingIndex + offset) % nestedFolderColors.length];
+      if (color !== parentColor) return color;
+    }
+    return nestedFolderColors[siblingIndex % nestedFolderColors.length];
   };
   const noteUsesFolderColor = (note: Note) =>
-    note.folder !== "Unfiled" || Boolean(assignedFolderColor(note.folder));
+    !isRootFolder(note.folder) || Boolean(assignedFolderColor(note.folder));
   const noteDisplayColor = (note: Note) =>
     noteUsesFolderColor(note)
       ? folderColor(note.folder)
@@ -899,6 +940,14 @@ function App() {
 
   useEffect(() => {
     let cancelled = false;
+    async function loadInstalledVersion() {
+      try {
+        const status = await apiRequest<{ currentVersion: string }>("/api/version");
+        if (!cancelled) setInstalledVersion(status.currentVersion);
+      } catch {
+        // Version display is best-effort and must not interrupt workspace use.
+      }
+    }
     async function checkForUpdates() {
       try {
         const status = await apiRequest<UpdateStatus>("/api/update");
@@ -908,6 +957,7 @@ function App() {
         // Update checks are best-effort and must not interrupt workspace use.
       }
     }
+    void loadInstalledVersion();
     void checkForUpdates();
     const interval = window.setInterval(() => void checkForUpdates(), updateCheckIntervalMs);
     return () => {
@@ -1790,6 +1840,31 @@ function App() {
   const linkedProjects = selectedNote
     ? workspace.projects.filter((project) => projectNoteIds(project).includes(selectedNote.id))
     : [];
+  const statisticsLinks = new Map<string, { source: Note; target: Note }>();
+  workspace.notes.forEach((source) => {
+    Array.from(source.content.matchAll(/\[\[([^\]]+)\]\]/g), (match) => match[1]).forEach((reference) => {
+      const target = resolveNoteLink(reference, workspace.notes);
+      if (!target || target.id === source.id) return;
+      statisticsLinks.set([source.id, target.id].sort().join("::"), { source, target });
+    });
+  });
+  const noteConnectionCounts = new Map(workspace.notes.map((note) => [note.id, 0]));
+  statisticsLinks.forEach(({ source, target }) => {
+    noteConnectionCounts.set(source.id, (noteConnectionCounts.get(source.id) ?? 0) + 1);
+    noteConnectionCounts.set(target.id, (noteConnectionCounts.get(target.id) ?? 0) + 1);
+  });
+  const connectedNoteCount = Array.from(noteConnectionCounts.values()).filter((count) => count > 0).length;
+  const mostConnectedNotes = workspace.notes
+    .map((note) => ({ note, connections: noteConnectionCounts.get(note.id) ?? 0 }))
+    .filter((entry) => entry.connections > 0)
+    .sort((left, right) => right.connections - left.connections || left.note.title.localeCompare(right.note.title))
+    .slice(0, 5);
+  const rootNoteCount = workspace.notes.filter((note) => isRootFolder(note.folder)).length;
+  const folderStatistics = folderPaths.map((folderPath) => ({
+    folderPath,
+    depth: folderPath.split("/").length,
+    noteCount: workspace.notes.filter((note) => note.folder === folderPath || note.folder.startsWith(`${folderPath}/`)).length,
+  }));
   const noteGraphNodes = workspace.notes.map((note, index) => {
     const mentionLinks = taggedPeopleInContent(note.content, workspace.projects)
       .map((person) => `[[${person.id}]]`)
@@ -1798,6 +1873,7 @@ function App() {
       ...note,
       content: [note.content, mentionLinks].filter(Boolean).join("\n"),
       color: noteDisplayColor(note),
+      positionSaved: Boolean(workspace.graphPositions[note.id]),
       ...(workspace.graphPositions[note.id] ??
         graphPositions[index] ?? {
           x: 430 + Math.cos(index * 2.4) * 230,
@@ -1823,6 +1899,7 @@ function App() {
         color: noteColorHex(details.color),
         kind: "team" as const,
         projectId: project.id,
+        positionSaved: Boolean(workspace.graphPositions[id]),
         ...(workspace.graphPositions[id] ?? graphPositions[fallbackIndex] ?? {
           x: 430 + Math.cos(fallbackIndex * 2.4) * 230,
           y: 300 + Math.sin(fallbackIndex * 2.4) * 190,
@@ -1830,7 +1907,28 @@ function App() {
       };
     }),
   );
-  const graphNodes = [...noteGraphNodes, ...teamGraphNodes];
+  const teamNodeCount = workspace.projects.reduce((total, project) => total + project.members.length, 0);
+  const folderGraphNodes = folderPaths.map((folderPath, index) => {
+    const id = `folder:${folderPath}`;
+    const separator = folderPath.lastIndexOf("/");
+    const parentPath = separator < 0 ? "" : folderPath.slice(0, separator);
+    const fallbackIndex = workspace.notes.length + teamNodeCount + index;
+    return {
+      id,
+      title: folderPath.slice(separator + 1),
+      folder: parentPath,
+      folderPath,
+      content: "",
+      color: folderColor(folderPath),
+      kind: "folder" as const,
+      positionSaved: Boolean(workspace.graphPositions[id]),
+      ...(workspace.graphPositions[id] ?? graphPositions[fallbackIndex] ?? {
+        x: 430 + Math.cos(fallbackIndex * 2.4) * 230,
+        y: 300 + Math.sin(fallbackIndex * 2.4) * 190,
+      }),
+    };
+  });
+  const graphNodes = [...noteGraphNodes, ...teamGraphNodes, ...folderGraphNodes];
 
     function dismissUpdateNotice() {
       if (!availableVersion) return;
@@ -2027,6 +2125,16 @@ function App() {
           >
             <Network size={17} />
             <span>{t.graph}</span>
+          </button>
+          <button
+            className={`nav-item ${view === "statistics" ? "nav-active" : ""}`}
+            onClick={() => {
+              setView("statistics");
+              setMobileOpen(false);
+            }}
+          >
+            <BarChart3 size={17} />
+            <span>{t.statistics}</span>
           </button>
         </nav>
         <div className="sidebar-divider" />
@@ -2355,6 +2463,7 @@ function App() {
               </button>
             </div>
           </div>
+          {installedVersion && <div className="installed-version">Crossvia {installedVersion}</div>}
         </div>
       </aside>
       {mobileOpen && (
@@ -2404,7 +2513,9 @@ function App() {
                 ? t.notes
                 : view === "projects"
                   ? t.projects
-                  : t.graph}
+                  : view === "graph"
+                    ? t.graph
+                    : t.statistics}
             </strong>
           </div>
           <div className="topbar-actions">
@@ -2804,6 +2915,65 @@ function App() {
               }
               onCreateNote={() => void createNote()}
             />
+          )}
+
+          {view === "statistics" && (
+            <section className="statistics-page page-enter">
+              <div className="page-heading-row">
+                <div>
+                  <p className="eyebrow">{t.statisticsEyebrow}</p>
+                  <h1>{t.statistics}</h1>
+                  <p className="page-subtitle">{workspace.workspaceName}</p>
+                </div>
+              </div>
+              <div className="statistics-summary">
+                <div className="statistics-metric"><span>{t.notes}</span><strong>{workspace.notes.length}</strong></div>
+                <div className="statistics-metric"><span>{t.statisticsNoteLinks}</span><strong>{statisticsLinks.size}</strong></div>
+                <div className="statistics-metric"><span>{t.statisticsFolders}</span><strong>{folderPaths.length}</strong></div>
+                <div className="statistics-metric"><span>{t.statisticsLinkedNotes}</span><strong>{connectedNoteCount}</strong></div>
+              </div>
+              <div className="statistics-grid">
+                <section className="statistics-section">
+                  <div className="statistics-section-heading">
+                    <h2>{t.statisticsTopConnected}</h2>
+                    <span>{mostConnectedNotes.length}</span>
+                  </div>
+                  {mostConnectedNotes.length ? mostConnectedNotes.map((entry) => (
+                    <button
+                      type="button"
+                      className="statistics-note-row"
+                      key={entry.note.id}
+                      onClick={() => { setSelectedNoteId(entry.note.id); setView("notes"); }}
+                    >
+                      <span>{entry.note.title}</span>
+                      <span>{entry.connections} {entry.connections === 1 ? t.statisticsLinkSingular : t.statisticsLinks}</span>
+                    </button>
+                  )) : <p className="statistics-empty">{t.statisticsNoConnected}</p>}
+                </section>
+                <section className="statistics-section">
+                  <div className="statistics-section-heading">
+                    <h2>{t.statisticsFolderBreakdown}</h2>
+                    <span>{folderPaths.length}</span>
+                  </div>
+                  {rootNoteCount > 0 && (
+                    <div className="statistics-folder-row">
+                      <span className="statistics-folder-name"><Folder size={14} />{t.unfiled}</span>
+                      <span className="statistics-folder-count">{rootNoteCount} {rootNoteCount === 1 ? t.statisticsNoteSingular : t.notes}</span>
+                      <div className="statistics-bar"><span style={{ width: `${Math.max(5, rootNoteCount / Math.max(rootNoteCount, ...folderStatistics.map((folder) => folder.noteCount), 1) * 100)}%` }} /></div>
+                    </div>
+                  )}
+                  {folderStatistics.length ? folderStatistics.map((folder) => (
+                    <div className="statistics-folder-row" key={folder.folderPath}>
+                      <span className="statistics-folder-name" style={{ paddingLeft: `${Math.min(folder.depth - 1, 4) * 12}px` }}>
+                        <Folder size={14} style={{ color: folderColor(folder.folderPath) }} />{folder.folderPath}
+                      </span>
+                      <span className="statistics-folder-count">{folder.noteCount} {folder.noteCount === 1 ? t.statisticsNoteSingular : t.notes}</span>
+                      <div className="statistics-bar"><span style={{ width: `${folder.noteCount ? Math.max(5, folder.noteCount / Math.max(rootNoteCount, ...folderStatistics.map((item) => item.noteCount), 1) * 100) : 0}%` }} /></div>
+                    </div>
+                  )) : rootNoteCount === 0 && <p className="statistics-empty">{t.statisticsNoFolders}</p>}
+                </section>
+              </div>
+            </section>
           )}
 
           {view === "projects" && (

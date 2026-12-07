@@ -693,6 +693,9 @@ const httpServer = createServer(async (request, response) => {
   try {
     const url = new URL(request.url, 'http://localhost')
     if (url.pathname.startsWith('/api/')) {
+      if (request.method === 'GET' && url.pathname === '/api/version') {
+        return sendJson(response, 200, { currentVersion })
+      }
       if (request.method === 'GET' && url.pathname === '/api/update') {
         return sendJson(response, 200, await getUpdateStatus())
       }

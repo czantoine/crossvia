@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type PointerEvent } from 'react'
 import { LocateFixed, Maximize2, Minimize2, Pause, Play, Plus, RotateCcw, Search, SlidersHorizontal, X, ZoomIn, ZoomOut } from 'lucide-react'
 
 type Point = { x: number; y: number }
-type GraphNode = Point & { id: string; title: string; folder: string; content: string; color: string; filePath?: string; kind?: 'note' | 'team'; projectId?: string }
+type GraphNode = Point & { id: string; title: string; folder: string; content: string; color: string; filePath?: string; kind?: 'note' | 'team' | 'folder'; folderPath?: string; projectId?: string; positionSaved?: boolean }
 type GraphGroup = { id: string; name: string; query: string; color: string }
 type ForceSettings = { center: number; repulsion: number; link: number; distance: number }
 const defaultForces: ForceSettings = { center: 0.52, repulsion: 12.65, link: 0.69, distance: 30 }
@@ -16,6 +16,7 @@ type GraphLabels = {
   graphHint: string
   selectedPage: string
   linkedPage: string
+  folderHierarchy: string
   graphDescription: string
   zoomIn: string
   zoomOut: string
@@ -31,6 +32,9 @@ type GraphLabels = {
   filters: string
   resetFilters: string
   closeFilters: string
+  folderDirection: string
+  towardRoot: string
+  towardNotes: string
   keywords: string
   attachments: string
   collaborators: string
@@ -42,12 +46,12 @@ type GraphLabels = {
   removeGroup: string
   groupName: string
   groupQuery: string
+  filterGroup: string
   display: string
   arrows: string
   textFade: string
   nodeSize: string
   linkThickness: string
-  animateGraph: string
   forces: string
   centralForce: string
   repulsionForce: string
@@ -103,6 +107,7 @@ function clamp(value: number, min: number, max: number) {
 }
 
 function resolveNodeReference(reference: string, nodes: GraphNode[]) {
+  const linkableNodes = nodes.filter((node) => node.kind !== 'folder')
   const rawTarget = reference.split('|')[0].split('#')[0].trim().replace(/\\/g, '/')
   let target = rawTarget
   try {
@@ -112,10 +117,35 @@ function resolveNodeReference(reference: string, nodes: GraphNode[]) {
   }
   const normalized = target.replace(/\.md$/i, '').toLocaleLowerCase()
   const basename = normalized.split('/').pop()?.replace(/[-_]+/g, ' ') ?? normalized
-  return nodes.find((node) => node.id === target)
-    ?? nodes.find((node) => node.filePath?.replace(/\\/g, '/').replace(/\.md$/i, '').toLocaleLowerCase() === normalized)
-    ?? nodes.find((node) => node.title.toLocaleLowerCase() === normalized)
-    ?? nodes.find((node) => node.title.toLocaleLowerCase() === basename)
+  return linkableNodes.find((node) => node.id === target)
+    ?? linkableNodes.find((node) => node.filePath?.replace(/\\/g, '/').replace(/\.md$/i, '').toLocaleLowerCase() === normalized)
+    ?? linkableNodes.find((node) => node.title.toLocaleLowerCase() === normalized)
+    ?? linkableNodes.find((node) => node.title.toLocaleLowerCase() === basename)
+}
+
+function resolveFolderReference(reference: string, nodes: GraphNode[]) {
+  const rawTarget = reference.split('|')[0].split('#')[0].trim().replace(/\\/g, '/')
+  let target = rawTarget
+  try {
+    target = decodeURIComponent(rawTarget)
+  } catch {
+    target = rawTarget
+  }
+  const normalized = target.replace(/\/+$/, '').toLocaleLowerCase()
+  const basename = normalized.split('/').pop()?.replace(/[-_]+/g, ' ') ?? normalized
+  const folders = nodes.filter((node) => node.kind === 'folder')
+  return folders.find((node) => node.folderPath?.replace(/\\/g, '/').toLocaleLowerCase() === normalized)
+    ?? folders.find((node) => node.title.toLocaleLowerCase() === normalized)
+    ?? folders.find((node) => node.title.toLocaleLowerCase() === basename)
+}
+
+function isRootFolderPath(folder: string) {
+  return !folder || folder.toLocaleLowerCase() === 'unfiled' || folder.toLocaleLowerCase() === 'sans dossier'
+}
+
+function nodeMatchesGroup(node: GraphNode, group: GraphGroup) {
+  const query = group.query.trim().toLocaleLowerCase()
+  return Boolean(query && `${node.title} ${node.folder} ${node.content}`.toLocaleLowerCase().includes(query))
 }
 
 export default function GraphCanvas({
@@ -133,8 +163,11 @@ export default function GraphCanvas({
   const canvasRef = useRef<HTMLDivElement>(null)
   const dragRef = useRef<DragState | null>(null)
   const animationFrameRef = useRef<number | null>(null)
+  const forceLayoutTimerRef = useRef<number | null>(null)
   const suppressClickUntilRef = useRef(0)
   const wheelHandlerRef = useRef<(event: globalThis.WheelEvent) => void>(() => undefined)
+  const autoLayoutSignatureRef = useRef('')
+  const autoLayoutCallbackRef = useRef<(onlyUnpositioned?: boolean, pinnedNode?: { id: string; point: Point }) => void>(() => undefined)
   const [pan, setPan] = useState<Point>({ x: 0, y: 0 })
   const [zoom, setZoom] = useState(1)
   const [dragging, setDragging] = useState(false)
@@ -146,15 +179,20 @@ export default function GraphCanvas({
   const [showCollaborators, setShowCollaborators] = useState(true)
   const [showOrphans, setShowOrphans] = useState(true)
   const [showArrows, setShowArrows] = useState(true)
+  const [folderDirection, setFolderDirection] = useState<'root' | 'children'>('root')
   const [textFade, setTextFade] = useState(-1.1)
   const [nodeScale, setNodeScale] = useState(1)
   const [linkWidth, setLinkWidth] = useState(2.4)
   const [forces, setForces] = useState<ForceSettings>(defaultForces)
+  const previousForcesRef = useRef(forces)
   const [groups, setGroups] = useState<GraphGroup[]>(() => readSavedGroups(spaceId))
+  const [activeGroupIds, setActiveGroupIds] = useState<string[]>([])
   const [playing, setPlaying] = useState(false)
   const [timelineActive, setTimelineActive] = useState(false)
   const [timelineStep, setTimelineStep] = useState(0)
   const [fullscreen, setFullscreen] = useState(false)
+  const graphNodeSignature = nodes.map((node) => node.id).sort().join('|')
+  const hasUnpositionedNodes = nodes.some((node) => !node.positionSaved)
 
   useEffect(() => {
     try {
@@ -180,6 +218,7 @@ export default function GraphCanvas({
 
   useEffect(() => () => {
     if (animationFrameRef.current !== null) cancelAnimationFrame(animationFrameRef.current)
+    if (forceLayoutTimerRef.current !== null) window.clearTimeout(forceLayoutTimerRef.current)
   }, [])
 
   const edgePairs = new Map<string, { id: string; source: GraphNode; target: GraphNode; bidirectional: boolean }>()
@@ -202,31 +241,173 @@ export default function GraphCanvas({
     })
   })
   const allEdges = Array.from(edgePairs.values())
-  const connectedIds = new Set(allEdges
-    .filter((edge) => showCollaborators || (edge.source.kind !== 'team' && edge.target.kind !== 'team'))
-    .flatMap((edge) => [edge.source.id, edge.target.id]))
+  const noteFolderRouteLinks = new Map<string, { source: GraphNode; target: GraphNode }>()
+  const folderReferenceLinks = new Map<string, { source: GraphNode; target: GraphNode }>()
+  nodes.filter((node) => node.kind !== 'folder' && node.kind !== 'team').forEach((source) => {
+    const linkedTitles = Array.from(source.content.matchAll(/\[\[([^\]]+)\]\]/g), (match) => match[1])
+    linkedTitles.forEach((title) => {
+      const noteTarget = resolveNodeReference(title, nodes)
+      if (noteTarget) {
+        if (noteTarget.id !== source.id && noteTarget.kind !== 'team'
+          && !isRootFolderPath(source.folder) && isRootFolderPath(noteTarget.folder)) {
+          const routeId = [source.id, noteTarget.id].sort().join('::')
+          noteFolderRouteLinks.set(routeId, { source, target: noteTarget })
+        }
+        return
+      }
+      const target = resolveFolderReference(title, nodes)
+      if (!target?.folderPath || !(source.folder === target.folderPath || source.folder.startsWith(`${target.folderPath}/`))) return
+      folderReferenceLinks.set(`${source.id}->${target.id}`, { source, target })
+    })
+  })
+  const connectedIds = new Set([
+    ...allEdges
+      .filter((edge) => showCollaborators || (edge.source.kind !== 'team' && edge.target.kind !== 'team'))
+      .flatMap((edge) => [edge.source.id, edge.target.id]),
+    ...Array.from(folderReferenceLinks.values()).flatMap(({ source, target }) => [source.id, target.id]),
+  ])
   const normalizedFilter = filter.toLocaleLowerCase().trim()
-  const filteredNodes = nodes.filter((node) => {
+  const activeGroups = groups.filter((group) => activeGroupIds.includes(group.id))
+  const matchingNodes = nodes.filter((node) => {
+    if (node.kind === 'folder') return false
     const searchable = `${node.title} ${node.folder} ${node.content}`.toLocaleLowerCase()
     const hasKeywords = /(^|\s)#[\p{L}\p{N}_-]+/u.test(node.content)
     const hasAttachments = /!\[\[[^\]]+\]\]|!\[[^\]]*\]\([^)]*\)|\[\[[^\]]+\.(?:png|jpe?g|gif|webp|svg|pdf|mp3|mp4)\]\]/i.test(node.content)
     return (!normalizedFilter || searchable.includes(normalizedFilter))
       && (!keywordOnly || hasKeywords)
       && (!attachmentOnly || hasAttachments)
+      && (!activeGroups.length || activeGroups.some((group) => nodeMatchesGroup(node, group)))
       && (showCollaborators || node.kind !== 'team')
       && (showOrphans || connectedIds.has(node.id))
   })
-  const visibleNodes = timelineActive ? filteredNodes.slice(0, timelineStep) : filteredNodes
+  const relevantFolderPaths = new Set<string>()
+  matchingNodes.filter((node) => node.kind !== 'team').forEach((node) => {
+    const segments = node.folder.split('/')
+    segments.forEach((_segment, index) => relevantFolderPaths.add(segments.slice(0, index + 1).join('/')))
+  })
+  const matchingFolderNodes = nodes.filter((node) => node.kind === 'folder'
+    && (relevantFolderPaths.has(node.folderPath ?? '')
+      || Boolean(normalizedFilter && `${node.title} ${node.folderPath ?? ''}`.toLocaleLowerCase().includes(normalizedFilter))))
+  const filteredNodes = [...matchingNodes, ...matchingFolderNodes]
+  const timelineNodes = filteredNodes.filter((node) => node.kind !== 'folder')
+  const visibleNodes = timelineActive
+    ? [...filteredNodes.filter((node) => node.kind === 'folder'), ...timelineNodes.slice(0, timelineStep)]
+    : filteredNodes
+
+  const folderNodesByPath = new Map(nodes
+    .filter((node) => node.kind === 'folder' && node.folderPath)
+    .map((node) => [node.folderPath as string, node]))
+  const notesByFolder = new Map<string, GraphNode[]>()
+  nodes.filter((node) => node.kind !== 'folder' && node.kind !== 'team').forEach((note) => {
+    const folderNotes = notesByFolder.get(note.folder) ?? []
+    folderNotes.push(note)
+    notesByFolder.set(note.folder, folderNotes)
+  })
+  const folderEdges: Array<{ id: string; source: GraphNode; target: GraphNode }> = []
+  folderNodesByPath.forEach((folderNode, folderPath) => {
+    const separator = folderPath.lastIndexOf('/')
+    if (separator >= 0) {
+      const parent = folderNodesByPath.get(folderPath.slice(0, separator))
+      if (parent) folderEdges.push({ id: `${parent.id}->${folderNode.id}`, source: parent, target: folderNode })
+    }
+    notesByFolder.get(folderPath)?.forEach((note) => folderEdges.push({ id: `${folderNode.id}->${note.id}`, source: folderNode, target: note }))
+  })
+  const linkedFolderEdgeIds = new Set<string>()
+  folderReferenceLinks.forEach(({ source, target }) => {
+    let currentPath = source.folder
+    let childFolder = folderNodesByPath.get(currentPath)
+    if (!childFolder) return
+    linkedFolderEdgeIds.add(`${childFolder.id}->${source.id}`)
+    while (currentPath !== target.folderPath) {
+      const separator = currentPath.lastIndexOf('/')
+      if (separator < 0) break
+      const parentPath = currentPath.slice(0, separator)
+      const parentFolder = folderNodesByPath.get(parentPath)
+      if (!parentFolder) break
+      linkedFolderEdgeIds.add(`${parentFolder.id}->${childFolder.id}`)
+      currentPath = parentPath
+      childFolder = parentFolder
+    }
+  })
+  const folderRouteConnectors = new Set<string>()
+  noteFolderRouteLinks.forEach(({ source, target }) => {
+    let currentPath = source.folder
+    let childFolder = folderNodesByPath.get(currentPath)
+    if (!childFolder) return
+    linkedFolderEdgeIds.add(`${childFolder.id}->${source.id}`)
+    while (currentPath.includes('/')) {
+      const separator = currentPath.lastIndexOf('/')
+      const parentFolder = folderNodesByPath.get(currentPath.slice(0, separator))
+      if (!parentFolder) break
+      linkedFolderEdgeIds.add(`${parentFolder.id}->${childFolder.id}`)
+      currentPath = currentPath.slice(0, separator)
+      childFolder = parentFolder
+    }
+    const connectorId = `route:${childFolder.id}->${target.id}`
+    if (!folderRouteConnectors.has(connectorId)) {
+      folderEdges.push({ id: connectorId, source: target, target: childFolder })
+      folderRouteConnectors.add(connectorId)
+    }
+    linkedFolderEdgeIds.add(connectorId)
+  })
 
   const positionOf = (node: GraphNode) =>
     positionOverrides[node.id] ?? { x: node.x, y: node.y }
   const visibleIds = new Set(visibleNodes.map((node) => node.id))
-  const edges = allEdges.filter((edge) => visibleIds.has(edge.source.id) && visibleIds.has(edge.target.id))
+  const edges = allEdges.filter((edge) => !noteFolderRouteLinks.has(edge.id) && visibleIds.has(edge.source.id) && visibleIds.has(edge.target.id))
+  const visibleFolderEdges = folderEdges.filter((edge) => visibleIds.has(edge.source.id) && visibleIds.has(edge.target.id))
+  const visibleFolderReferenceLinks = Array.from(folderReferenceLinks.values())
+    .filter(({ source, target }) => visibleIds.has(source.id) && visibleIds.has(target.id))
+  const visibleNoteFolderRouteLinks = Array.from(noteFolderRouteLinks.values())
+    .filter(({ source, target }) => visibleIds.has(source.id) && visibleIds.has(target.id))
+  const connectionCounts = new Map(nodes.map((node) => [node.id, 0]))
+  ;[
+    ...allEdges.filter((edge) => !noteFolderRouteLinks.has(edge.id)),
+    ...folderEdges,
+  ].forEach((edge) => {
+    connectionCounts.set(edge.source.id, (connectionCounts.get(edge.source.id) ?? 0) + 1)
+    connectionCounts.set(edge.target.id, (connectionCounts.get(edge.target.id) ?? 0) + 1)
+  })
+  ;[
+    ...folderReferenceLinks.values(),
+    ...noteFolderRouteLinks.values(),
+  ].forEach(({ source, target }) => {
+    connectionCounts.set(source.id, (connectionCounts.get(source.id) ?? 0) + 1)
+    connectionCounts.set(target.id, (connectionCounts.get(target.id) ?? 0) + 1)
+  })
+  const connectionScaleFor = (node: GraphNode) => 1 + Math.min(connectionCounts.get(node.id) ?? 0, 6) * 0.035
+  const haloRadiusFor = (node: GraphNode) => (visibleNodes[0]?.id === node.id ? 34 : 27) * nodeScale * connectionScaleFor(node)
+  const coreRadiusFor = (node: GraphNode) => (visibleNodes[0]?.id === node.id ? 10 : 7) * nodeScale * (1 + Math.min(connectionCounts.get(node.id) ?? 0, 6) * 0.02)
+  function findAvailablePoint(node: GraphNode, preferred: Point): Point | null {
+    const isAvailable = (candidate: Point) => nodes.every((other) => {
+      if (other.id === node.id) return true
+      const otherPoint = positionOf(other)
+      return Math.hypot(candidate.x - otherPoint.x, candidate.y - otherPoint.y)
+        >= haloRadiusFor(node) + haloRadiusFor(other) + 14
+    })
+    const bounded = {
+      x: clamp(preferred.x, 35, width - 35),
+      y: clamp(preferred.y, 35, height - 50),
+    }
+    if (isAvailable(bounded)) return bounded
+    for (let radius = 12; radius <= 360; radius += 12) {
+      for (let spoke = 0; spoke < 24; spoke += 1) {
+        const angle = (spoke / 24) * Math.PI * 2
+        const candidate = {
+          x: clamp(bounded.x + Math.cos(angle) * radius, 35, width - 35),
+          y: clamp(bounded.y + Math.sin(angle) * radius, 35, height - 50),
+        }
+        if (isAvailable(candidate)) return candidate
+      }
+    }
+    return null
+  }
 
   function resetPositions() {
     if (animationFrameRef.current !== null) cancelAnimationFrame(animationFrameRef.current)
     animationFrameRef.current = null
     setPositionOverrides({})
+    autoLayoutSignatureRef.current = ''
     onResetPositions()
   }
 
@@ -237,11 +418,13 @@ export default function GraphCanvas({
     setShowCollaborators(true)
     setShowOrphans(true)
     setShowArrows(true)
+    setFolderDirection('root')
     setTextFade(-1.1)
     setNodeScale(1)
     setLinkWidth(2.4)
     setForces(defaultForces)
     setGroups([])
+    setActiveGroupIds([])
     resetTimeline()
   }
 
@@ -250,7 +433,7 @@ export default function GraphCanvas({
       id: `group-${Date.now()}`,
       name: `${labels.newGroup} ${current.length + 1}`,
       query: filter.trim() || nodes.find((node) => node.id === selectedNoteId)?.title || nodes[0]?.title || '',
-      color: ['#a879f5', '#55a98b', '#d48569', '#668ed0'][current.length % 4],
+      color: ['#687587', '#b47765', '#9a855a', '#718997'][current.length % 4],
     }])
   }
 
@@ -259,21 +442,49 @@ export default function GraphCanvas({
   }
 
   function groupColorFor(node: GraphNode) {
-    const searchable = `${node.title} ${node.folder} ${node.content}`.toLocaleLowerCase()
-    return groups.find((group) => group.query.trim() && searchable.includes(group.query.toLocaleLowerCase().trim()))?.color
+    return groups.find((group) => (!activeGroups.length || activeGroupIds.includes(group.id)) && nodeMatchesGroup(node, group))?.color
   }
 
   function updateForce(key: keyof ForceSettings, value: number) {
     setForces((current) => ({ ...current, [key]: value }))
   }
 
-  function animateGraph() {
+  function activateNode(node: GraphNode) {
+    if (node.kind === 'team' && node.projectId) {
+      onSelectTeamMember(node.projectId)
+      return
+    }
+    if (node.kind === 'folder' && node.folderPath) {
+      const firstNote = nodes.find((candidate) => candidate.kind !== 'folder'
+        && candidate.kind !== 'team'
+        && (candidate.folder === node.folderPath || candidate.folder.startsWith(`${node.folderPath}/`)))
+      if (firstNote) onSelectNote(firstNote.id)
+      return
+    }
+    onSelectNote(node.id)
+  }
+
+  function animateGraph(onlyUnpositioned = false, pinnedNode?: { id: string; point: Point }) {
     const animatedNodes = filteredNodes.slice(0, 300)
     if (animatedNodes.length < 2) return
+    const fixedNodeIds = new Set(onlyUnpositioned
+      ? animatedNodes.filter((node) => node.positionSaved).map((node) => node.id)
+      : [])
+    if (pinnedNode) fixedNodeIds.add(pinnedNode.id)
+    const moveableNodes = animatedNodes.filter((node) => !fixedNodeIds.has(node.id))
+    if (moveableNodes.length === 0) return
     if (animationFrameRef.current !== null) cancelAnimationFrame(animationFrameRef.current)
     const points = new Map(animatedNodes.map((node) => [node.id, { ...positionOf(node) }]))
+    if (pinnedNode && points.has(pinnedNode.id)) points.set(pinnedNode.id, pinnedNode.point)
     const velocities = new Map(animatedNodes.map((node) => [node.id, { x: 0, y: 0 }]))
-    const activeEdges = allEdges.filter((edge) => points.has(edge.source.id) && points.has(edge.target.id))
+    const forceEdges = [
+      ...allEdges,
+      ...folderEdges,
+      ...Array.from(folderReferenceLinks.values(), ({ source, target }) => ({ id: `reference:${source.id}->${target.id}`, source, target })),
+    ]
+    const activeEdges = forceEdges.filter((edge) => points.has(edge.source.id) && points.has(edge.target.id))
+    const animatedNodesById = new Map(animatedNodes.map((node) => [node.id, node]))
+    const structuralEdgeIds = new Set(folderEdges.map((edge) => edge.id))
     for (let iteration = 0; iteration < 160; iteration += 1) {
       const forcesById = new Map(animatedNodes.map((node) => [node.id, { x: (width / 2 - (points.get(node.id)?.x ?? width / 2)) * forces.center * 0.0007, y: (height / 2 - (points.get(node.id)?.y ?? height / 2)) * forces.center * 0.0007 }]))
       for (let left = 0; left < animatedNodes.length; left += 1) {
@@ -285,7 +496,9 @@ export default function GraphCanvas({
           const dx = firstPoint.x - secondPoint.x || 0.01
           const dy = firstPoint.y - secondPoint.y || 0.01
           const distance = Math.hypot(dx, dy) || 1
-          const strength = forces.repulsion * 0.3 / distance
+          const minimumDistance = haloRadiusFor(first) + haloRadiusFor(second) + 14
+          const overlap = Math.max(0, minimumDistance - distance)
+          const strength = forces.repulsion * 0.3 / distance + overlap * 0.035
           const firstForce = forcesById.get(first.id) as Point
           const secondForce = forcesById.get(second.id) as Point
           firstForce.x += (dx / distance) * strength
@@ -300,7 +513,12 @@ export default function GraphCanvas({
         const dx = target.x - source.x
         const dy = target.y - source.y
         const distance = Math.hypot(dx, dy) || 1
-        const strength = (distance - forces.distance * 4) * forces.link * 0.0018
+        const sourceNode = animatedNodesById.get(edge.source.id) as GraphNode
+        const targetNode = animatedNodesById.get(edge.target.id) as GraphNode
+        const minimumDistance = haloRadiusFor(sourceNode) + haloRadiusFor(targetNode) + 16
+        const targetDistance = Math.max(forces.distance * 4, minimumDistance)
+        const structuralBoost = structuralEdgeIds.has(edge.id) ? 1.7 : 1
+        const strength = (distance - targetDistance) * forces.link * 0.0018 * structuralBoost
         const sourceForce = forcesById.get(edge.source.id) as Point
         const targetForce = forcesById.get(edge.target.id) as Point
         sourceForce.x += (dx / distance) * strength
@@ -309,6 +527,10 @@ export default function GraphCanvas({
         targetForce.y -= (dy / distance) * strength
       }
       for (const node of animatedNodes) {
+        if (fixedNodeIds.has(node.id)) {
+          velocities.set(node.id, { x: 0, y: 0 })
+          continue
+        }
         const velocity = velocities.get(node.id) as Point
         const force = forcesById.get(node.id) as Point
         velocity.x = (velocity.x + force.x) * 0.86
@@ -323,13 +545,40 @@ export default function GraphCanvas({
         point.y = clamp(point.y + velocity.y, 35, height - 50)
       }
     }
-    const origins = new Map(animatedNodes.map((node) => [node.id, positionOf(node)]))
-    const targets = new Map(points)
+    for (let iteration = 0; iteration < 24; iteration += 1) {
+      for (let left = 0; left < animatedNodes.length; left += 1) {
+        for (let right = left + 1; right < animatedNodes.length; right += 1) {
+          const first = animatedNodes[left]
+          const second = animatedNodes[right]
+          const firstPoint = points.get(first.id) as Point
+          const secondPoint = points.get(second.id) as Point
+          const dx = firstPoint.x - secondPoint.x || 0.01
+          const dy = firstPoint.y - secondPoint.y || 0.01
+          const distance = Math.hypot(dx, dy) || 1
+          const overlap = haloRadiusFor(first) + haloRadiusFor(second) + 14 - distance
+          if (overlap <= 0) continue
+          const firstIsFixed = fixedNodeIds.has(first.id)
+          const secondIsFixed = fixedNodeIds.has(second.id)
+          if (firstIsFixed && secondIsFixed) continue
+          const correction = overlap * (firstIsFixed || secondIsFixed ? 0.9 : 0.45) / distance
+          if (!firstIsFixed) {
+            firstPoint.x = clamp(firstPoint.x + dx * correction, 35, width - 35)
+            firstPoint.y = clamp(firstPoint.y + dy * correction, 35, height - 50)
+          }
+          if (!secondIsFixed) {
+            secondPoint.x = clamp(secondPoint.x - dx * correction, 35, width - 35)
+            secondPoint.y = clamp(secondPoint.y - dy * correction, 35, height - 50)
+          }
+        }
+      }
+    }
+    const origins = new Map(moveableNodes.map((node) => [node.id, positionOf(node)]))
+    const targets = new Map(moveableNodes.map((node) => [node.id, points.get(node.id) as Point]))
     const startTime = performance.now()
     const animateFrame = (time: number) => {
       const progress = clamp((time - startTime) / 850, 0, 1)
       const eased = 1 - Math.pow(1 - progress, 3)
-      const current = Object.fromEntries(animatedNodes.map((node) => {
+      const current = Object.fromEntries(moveableNodes.map((node) => {
         const origin = origins.get(node.id) as Point
         const target = targets.get(node.id) as Point
         return [node.id, { x: origin.x + (target.x - origin.x) * eased, y: origin.y + (target.y - origin.y) * eased }]
@@ -345,16 +594,35 @@ export default function GraphCanvas({
     animationFrameRef.current = requestAnimationFrame(animateFrame)
   }
 
+  autoLayoutCallbackRef.current = animateGraph
+
+  useEffect(() => {
+    if (!graphNodeSignature || graphNodeSignature === autoLayoutSignatureRef.current
+      || nodes.length < 2 || !hasUnpositionedNodes) return
+    autoLayoutSignatureRef.current = graphNodeSignature
+    autoLayoutCallbackRef.current(true)
+  }, [graphNodeSignature, hasUnpositionedNodes, nodes.length])
+
+  useEffect(() => {
+    if (previousForcesRef.current === forces) return
+    previousForcesRef.current = forces
+    if (forceLayoutTimerRef.current !== null) window.clearTimeout(forceLayoutTimerRef.current)
+    forceLayoutTimerRef.current = window.setTimeout(() => {
+      forceLayoutTimerRef.current = null
+      autoLayoutCallbackRef.current()
+    }, 180)
+  }, [forces])
+
   useEffect(() => {
     if (!playing) return
-    if (timelineStep >= filteredNodes.length) {
+    if (timelineStep >= timelineNodes.length) {
       setPlaying(false)
       setTimelineActive(false)
       return
     }
     const timer = window.setTimeout(() => setTimelineStep((step) => step + 1), 700)
     return () => window.clearTimeout(timer)
-  }, [playing, timelineStep, filteredNodes.length])
+  }, [playing, timelineStep, timelineNodes.length])
 
   function svgPoint(clientX: number, clientY: number): Point {
     const svg = svgRef.current
@@ -402,14 +670,18 @@ export default function GraphCanvas({
       x: clamp(drag.origin.x + dx / zoom, 35, width - 35),
       y: clamp(drag.origin.y + dy / zoom, 35, height - 50),
     }
-    drag.lastPoint = nextPoint
-    setPositionOverrides((current) => ({ ...current, [drag.nodeId as string]: nextPoint }))
+    const node = nodes.find((candidate) => candidate.id === drag.nodeId)
+    const availablePoint = node ? findAvailablePoint(node, nextPoint) : nextPoint
+    if (!availablePoint) return
+    drag.lastPoint = availablePoint
+    setPositionOverrides((current) => ({ ...current, [drag.nodeId as string]: availablePoint }))
   }
 
   function endPointer(event: PointerEvent<SVGSVGElement>) {
     const drag = dragRef.current
     if (drag?.kind === 'node' && drag.moved && drag.nodeId && drag.lastPoint) {
       onMoveNode(drag.nodeId, drag.lastPoint)
+      autoLayoutCallbackRef.current(false, { id: drag.nodeId, point: drag.lastPoint })
     }
     if (drag?.kind === 'node' && drag.moved) suppressClickUntilRef.current = Date.now() + 300
     dragRef.current = null
@@ -457,7 +729,7 @@ export default function GraphCanvas({
   }
 
   function startTimeline() {
-    if (timelineStep >= filteredNodes.length) setTimelineStep(0)
+    if (timelineStep >= timelineNodes.length) setTimelineStep(0)
     setTimelineActive(true)
     setPlaying(true)
   }
@@ -475,7 +747,7 @@ export default function GraphCanvas({
           <p className="eyebrow">{labels.graphEyebrow}</p>
           <h1>{labels.graph}</h1>
           <p className="page-subtitle">
-            {visibleNodes.filter((node) => node.kind !== 'team').length} {labels.notesCount} <span>·</span> {edges.length} {labels.linksCount}
+            {visibleNodes.filter((node) => node.kind !== 'team' && node.kind !== 'folder').length} {labels.notesCount} <span>·</span> {edges.length + visibleFolderReferenceLinks.length + visibleNoteFolderRouteLinks.length} {labels.linksCount}
           </p>
         </div>
         <button className="secondary-button" onClick={onCreateNote}>
@@ -487,7 +759,7 @@ export default function GraphCanvas({
           <aside className="graph-filter-panel">
             <div className="graph-filter-panel-header">
               <strong>{labels.filters}</strong>
-              <span className="graph-match-count">{visibleNodes.filter((node) => node.kind !== 'team').length}/{nodes.filter((node) => node.kind !== 'team').length}</span>
+              <span className="graph-match-count">{visibleNodes.filter((node) => node.kind !== 'team' && node.kind !== 'folder').length}/{nodes.filter((node) => node.kind !== 'team' && node.kind !== 'folder').length}</span>
               <button type="button" className="icon-button" title={labels.resetFilters} aria-label={labels.resetFilters} onClick={resetFilters}><RotateCcw size={17} /></button>
               <button type="button" className="icon-button" title={labels.closeFilters} aria-label={labels.closeFilters} onClick={() => setShowFilterPanel(false)}><X size={18} /></button>
             </div>
@@ -508,14 +780,24 @@ export default function GraphCanvas({
                 <div className="graph-group-row" key={group.id}>
                   <input value={group.name} onChange={(event) => updateGroup(group.id, { name: event.target.value })} aria-label={labels.groupName} />
                   <input value={group.query} onChange={(event) => updateGroup(group.id, { query: event.target.value })} placeholder={labels.groupQuery} aria-label={labels.groupQuery} />
+                  <label className="graph-group-filter" title={`${labels.filterGroup}: ${group.name}`}>
+                    <input type="checkbox" checked={activeGroupIds.includes(group.id)} aria-label={`${labels.filterGroup}: ${group.name}`} onChange={() => setActiveGroupIds((current) => current.includes(group.id) ? current.filter((id) => id !== group.id) : [...current, group.id])} />
+                  </label>
                   <input type="color" value={group.color} onChange={(event) => updateGroup(group.id, { color: event.target.value })} aria-label={labels.groupName} />
-                  <button type="button" className="icon-button" title={`${labels.removeGroup}: ${group.name}`} aria-label={`${labels.removeGroup}: ${group.name}`} onClick={() => setGroups((current) => current.filter((item) => item.id !== group.id))}><X size={15} /></button>
+                  <button type="button" className="icon-button" title={`${labels.removeGroup}: ${group.name}`} aria-label={`${labels.removeGroup}: ${group.name}`} onClick={() => { setGroups((current) => current.filter((item) => item.id !== group.id)); setActiveGroupIds((current) => current.filter((id) => id !== group.id)) }}><X size={15} /></button>
                 </div>
               ))}
             </details>
             <details className="graph-filter-section" open>
               <summary>{labels.display}</summary>
               <label className="graph-switch-row"><span>{labels.arrows}</span><input type="checkbox" checked={showArrows} onChange={(event) => setShowArrows(event.target.checked)} /></label>
+              <div className="graph-direction-row">
+                <span>{labels.folderDirection}</span>
+                <div className="graph-direction-control" role="group" aria-label={labels.folderDirection}>
+                  <button type="button" aria-pressed={folderDirection === 'root'} onClick={() => setFolderDirection('root')}>{labels.towardRoot}</button>
+                  <button type="button" aria-pressed={folderDirection === 'children'} onClick={() => setFolderDirection('children')}>{labels.towardNotes}</button>
+                </div>
+              </div>
               <label className="graph-range-row"><span>{labels.textFade}</span><div><output>{textFade.toFixed(2)}</output><input type="range" min="-1.1" max="3" step="0.01" value={textFade} onChange={(event) => setTextFade(Number(event.target.value))} /></div></label>
               <label className="graph-range-row"><span>{labels.nodeSize}</span><div><output>{nodeScale.toFixed(2)}</output><input type="range" min="0.5" max="2.5" step="0.01" value={nodeScale} onChange={(event) => setNodeScale(Number(event.target.value))} /></div></label>
               <label className="graph-range-row"><span>{labels.linkThickness}</span><div><output>{linkWidth.toFixed(2)}</output><input type="range" min="0.5" max="5" step="0.01" value={linkWidth} onChange={(event) => setLinkWidth(Number(event.target.value))} /></div></label>
@@ -526,7 +808,6 @@ export default function GraphCanvas({
               <label className="graph-range-row"><span>{labels.repulsionForce}</span><div><output>{forces.repulsion.toFixed(2)}</output><input type="range" min="0" max="20" step="0.01" value={forces.repulsion} onChange={(event) => updateForce('repulsion', Number(event.target.value))} /></div></label>
               <label className="graph-range-row"><span>{labels.linkForce}</span><div><output>{forces.link.toFixed(2)}</output><input type="range" min="0" max="1.5" step="0.01" value={forces.link} onChange={(event) => updateForce('link', Number(event.target.value))} /></div></label>
               <label className="graph-range-row"><span>{labels.linkDistance}</span><div><output>{forces.distance.toFixed(0)}</output><input type="range" min="10" max="100" step="1" value={forces.distance} onChange={(event) => updateForce('distance', Number(event.target.value))} /></div></label>
-              <button type="button" className="graph-animate-button" onClick={animateGraph}>{labels.animateGraph}</button>
             </details>
           </aside>
         )}
@@ -551,7 +832,7 @@ export default function GraphCanvas({
               <button type="button" className="icon-button" title={fullscreen ? labels.exitFullscreen : labels.fullscreen} aria-label={fullscreen ? labels.exitFullscreen : labels.fullscreen} onClick={() => void toggleFullscreen()}>{fullscreen ? <Minimize2 size={15} /> : <Maximize2 size={15} />}</button>
             </div>
           </div>
-          {timelineActive && <input className="graph-timeline" type="range" min="0" max={filteredNodes.length} value={Math.min(timelineStep, filteredNodes.length)} aria-label={labels.playTimeline} onChange={(event) => { setPlaying(false); setTimelineStep(Number(event.target.value)) }} />}
+          {timelineActive && <input className="graph-timeline" type="range" min="0" max={timelineNodes.length} value={Math.min(timelineStep, timelineNodes.length)} aria-label={labels.playTimeline} onChange={(event) => { setPlaying(false); setTimelineStep(Number(event.target.value)) }} />}
           <svg
           ref={svgRef}
           className={`graph-svg ${dragging ? 'is-dragging' : ''}`}
@@ -587,10 +868,8 @@ export default function GraphCanvas({
               const source = positionOf(edge.source)
               const target = positionOf(edge.target)
               const distance = Math.hypot(target.x - source.x, target.y - source.y) || 1
-              const targetNode = visibleNodes.find((node) => node.id === edge.target.id)
-              const sourceNode = visibleNodes.find((node) => node.id === edge.source.id)
-              const targetRadius = (targetNode === visibleNodes[0] ? 34 : 27) * nodeScale
-              const sourceRadius = (sourceNode === visibleNodes[0] ? 34 : 27) * nodeScale
+              const targetRadius = haloRadiusFor(edge.target)
+              const sourceRadius = haloRadiusFor(edge.source)
               const directionX = (target.x - source.x) / distance
               const directionY = (target.y - source.y) / distance
               const arrowTip = {
@@ -610,19 +889,51 @@ export default function GraphCanvas({
                 </g>
               )
             })}
-            {visibleNodes.map((node, index) => {
+            {visibleFolderEdges.map((edge, index) => {
+              const edgeStart = folderDirection === 'root' ? edge.target : edge.source
+              const edgeEnd = folderDirection === 'root' ? edge.source : edge.target
+              const source = positionOf(edgeStart)
+              const target = positionOf(edgeEnd)
+              const distance = Math.hypot(target.x - source.x, target.y - source.y) || 1
+              const directionX = (target.x - source.x) / distance
+              const directionY = (target.y - source.y) / distance
+              const sourceNode = edgeStart
+              const targetNode = edgeEnd
+              const sourceRadius = haloRadiusFor(sourceNode)
+              const targetRadius = haloRadiusFor(targetNode)
+              const sourceOffset = Math.min(sourceRadius - 1, distance * 0.45)
+              const targetOffset = Math.min(targetRadius - 1, distance * 0.45)
+              const lineStart = {
+                x: source.x + directionX * sourceOffset,
+                y: source.y + directionY * sourceOffset,
+              }
+              const arrowTip = {
+                x: target.x - directionX * targetOffset,
+                y: target.y - directionY * targetOffset,
+              }
+              const path = `M ${lineStart.x} ${lineStart.y} L ${arrowTip.x} ${arrowTip.y}`
+              return (
+                <g key={edge.id}>
+                  <line className={`graph-folder-link ${linkedFolderEdgeIds.has(edge.id) ? 'graph-folder-link-active' : ''}`} x1={lineStart.x} y1={lineStart.y} x2={arrowTip.x} y2={arrowTip.y} markerEnd={showArrows ? 'url(#graph-arrowhead)' : undefined} />
+                  <circle className="graph-pulse graph-folder-pulse" r="3" fill={edgeStart.color}>
+                    <animateMotion path={path} dur={`${2.5 + (index % 3) * 0.45}s`} begin={`${(index % 5) * 0.35}s`} repeatCount="indefinite" />
+                  </circle>
+                </g>
+              )
+            })}
+            {visibleNodes.map((node) => {
               const point = positionOf(node)
               const color = groupColorFor(node) ?? node.color
-              const haloRadius = (index === 0 ? 34 : 27) * nodeScale
-              const coreRadius = (index === 0 ? 10 : 7) * nodeScale
+              const haloRadius = haloRadiusFor(node)
+              const coreRadius = coreRadiusFor(node)
               const labelOpacity = clamp(1 - Math.max(0, textFade - zoom * 2) * 0.3, 0.15, 1)
               return (
                 <g
                   key={node.id}
-                  className={`graph-node ${selectedNoteId === node.id ? 'graph-node-selected' : ''}`}
+                  className={`graph-node ${node.kind === 'folder' ? 'graph-folder-node' : ''} ${selectedNoteId === node.id ? 'graph-node-selected' : ''}`}
                   role="button"
                   tabIndex={0}
-                  aria-label={node.title}
+                  aria-label={node.folderPath ?? node.title}
                   transform={`translate(${point.x} ${point.y})`}
                   onPointerDown={(event) => beginNodeDrag(event, node)}
                   onClick={(event) => {
@@ -631,17 +942,17 @@ export default function GraphCanvas({
                       event.stopPropagation()
                       return
                     }
-                    if (node.kind === 'team' && node.projectId) onSelectTeamMember(node.projectId)
-                    else onSelectNote(node.id)
+                    activateNode(node)
                   }}
                   onKeyDown={(event) => {
                     if (event.key !== 'Enter' && event.key !== ' ') return
-                    if (node.kind === 'team' && node.projectId) onSelectTeamMember(node.projectId)
-                    else onSelectNote(node.id)
+                    activateNode(node)
                   }}
                 >
                   <circle className="graph-node-halo" cx="0" cy="0" r={haloRadius} style={{ fill: color, fillOpacity: 0.15, stroke: color }} />
-                  <circle className="graph-node-core" cx="0" cy="0" r={coreRadius} style={{ fill: color }} />
+                  {node.kind === 'folder'
+                    ? <rect className="graph-node-core" x={-coreRadius} y={-coreRadius} width={coreRadius * 2} height={coreRadius * 2} rx="3" style={{ fill: color }} />
+                    : <circle className="graph-node-core" cx="0" cy="0" r={coreRadius} style={{ fill: color }} />}
                   <text className="graph-node-label" x="0" y={haloRadius + 14} style={{ opacity: labelOpacity, fontSize: `${12 * Math.sqrt(nodeScale)}px` }}>{node.title.length > 23 ? `${node.title.slice(0, 21)}…` : node.title}</text>
                   <text className="graph-node-folder" x="0" y={haloRadius + 31} style={{ opacity: labelOpacity }}>{node.folder}</text>
                 </g>
@@ -658,6 +969,7 @@ export default function GraphCanvas({
           <div className="graph-legend">
             <span><i className="legend-current" />{labels.selectedPage}</span>
             <span><i className="legend-linked" />{labels.linkedPage}</span>
+            <span><i className="legend-folder" />{labels.folderHierarchy}</span>
           </div>
         </div>
       </div>

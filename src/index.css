@@ -2,8 +2,8 @@
 
 :root {
   font-family: 'DM Sans', 'Avenir Next', sans-serif;
-  color: #242a28;
-  background: #f5f6f2;
+  color: #282d32;
+  background: #eef0f2;
   font-synthesis: none;
   text-rendering: optimizeLegibility;
   -webkit-font-smoothing: antialiased;
@@ -19,7 +19,7 @@ body { margin: 0; min-width: 320px; min-height: 100vh; }
 button, input, textarea, select { font: inherit; }
 button { cursor: pointer; }
 button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-visible {
-  outline: 2px solid #309b76;
+  outline: 2px solid #667588;
   outline-offset: 2px;
 }
-::selection { color: #1d2b24; background: #ccebdc; }
+::selection { color: #282d32; background: #dce1e7; }
