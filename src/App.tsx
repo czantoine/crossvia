@@ -1,7 +1,15 @@
-import GraphCanvas from './GraphCanvas'
+import { lazy, Suspense } from 'react'
+
+const GraphCanvas = lazy(() => import('./GraphCanvas'))
+const StatisticsView = lazy(() => import('./views/StatisticsView'))
+const CalendarView = lazy(() => import('./views/CalendarView'))
+const BudgetView = lazy(() => import('./views/BudgetView'))
+const ProjectsView = lazy(() => import('./views/ProjectsView'))
+const NotesView = lazy(() => import('./views/NotesView'))
 import {
-  Fragment,
   useEffect,
+  useDeferredValue,
+  useMemo,
   useRef,
   useState,
   type FormEvent,
@@ -9,26 +17,67 @@ import {
   type MouseEvent,
 } from "react";
 import ReactMarkdown from "react-markdown";
-import remarkGfm from "remark-gfm";
-import rehypeRaw from "rehype-raw";
-import rehypeSanitize, { defaultSchema } from "rehype-sanitize";
+import { ApiError, apiRequest, spaceApiRequest, spaceApiUrl } from "./api";
+import { flushMutationQueue, queueMutation } from "./offlineQueue";
 import {
-  ArrowDownRight,
-  ArrowUpRight,
+  defaultMemberDetails,
+  monthKeyOffset,
+  monthOffset,
+  normalizeProject,
+  normalizedMonthlyAmount,
+  parseFinanceAmount,
+  parseFinanceFrequency,
+  projectMemberDetails,
+  projectNoteIds,
+} from "./projectUtils";
+import {
+  noteColorHex,
+  noteColorOptions,
+  resolveFolderLink,
+  resolveNoteLink,
+} from "./utils";
+import type {
+  BudgetCategory,
+  BudgetGranularity,
+  BudgetHorizonUnit,
+  BudgetTaxMode,
+  CalendarEvent,
+  CalendarRecurrence,
+  CompletionItem,
+  CompletionState,
+  Entry,
+  Investment,
+  Liability,
+  Locale,
+  MemberDetails,
+  MemberEditDraft,
+  Note,
+  NoteFinanceKind,
+  ParsedEntry,
+  ParsedLiability,
+  Project,
+  Space,
+  TaggedPerson,
+  Task,
+  Theme,
+  UpdateStatus,
+  View,
+  Workspace,
+} from "./types";
+import type { CalendarEventDraft } from './views/CalendarView'
+import remarkGfm from "remark-gfm";
+import {
   BarChart3,
   CalendarDays,
   Check,
   ChevronDown,
   ChevronRight,
-  CircleHelp,
   Download,
-  Eye,
   FilePlus2,
   FileText,
   Folder,
   FolderKanban,
   FolderPlus,
-  GitFork,
   Menu,
   Moon,
   Network,
@@ -37,166 +86,13 @@ import {
   Plus,
   RotateCcw,
   Search,
-  SlidersHorizontal,
   Sun,
-  Tag,
   Trash2,
   Upload,
-  Users,
   WalletCards,
   X,
 } from "lucide-react";
 import "./App.css";
-
-const markdownSanitizeSchema = {
-  ...defaultSchema,
-  tagNames: [...new Set([
-    ...(defaultSchema.tagNames ?? []),
-    "abbr",
-    "article",
-    "address",
-    "aside",
-    "b",
-    "bdi",
-    "bdo",
-    "center",
-    "cite",
-    "data",
-    "details",
-    "dfn",
-    "figcaption",
-    "figure",
-    "footer",
-    "header",
-    "hgroup",
-    "i",
-    "ins",
-    "kbd",
-    "main",
-    "mark",
-    "nav",
-    "q",
-    "rp",
-    "rt",
-    "ruby",
-    "s",
-    "samp",
-    "section",
-    "small",
-    "summary",
-    "time",
-    "u",
-    "var",
-    "wbr",
-  ])],
-};
-
-type Locale = "en" | "fr";
-type View = "notes" | "projects" | "graph" | "statistics" | "budget";
-type BudgetHorizonUnit = "month" | "year";
-type BudgetGranularity = "day" | "month";
-type BudgetTaxMode = "ht" | "ttc";
-type Theme = "light" | "dark";
-type Space = { id: string; name: string; icon: string };
-type Note = {
-  id: string;
-  title: string;
-  folder: string;
-  content: string;
-  updated: string;
-  color: string;
-  filePath?: string;
-};
-type Entry = {
-  id: string;
-  label: string;
-  amount: number;
-  kind: "expense" | "revenue";
-  frequency?: "one-time" | "monthly" | "annual";
-  sourceNoteId?: string;
-};
-type ParsedEntry = Entry & { projectName?: string };
-type NoteFinanceKind = "expense" | "revenue" | "investment" | "debt";
-type Investment = {
-  id: string;
-  label: string;
-  amount: number;
-  usefulLifeMonths: number;
-  startMonth: string;
-  sourceNoteId?: string;
-  projectName?: string;
-};
-type Liability = {
-  id: string;
-  label: string;
-  balance: number;
-  monthlyPayment: number;
-  annualRate?: number;
-  sourceNoteId?: string;
-  linkedNoteId?: string;
-};
-type ParsedLiability = Liability & { projectName?: string };
-type BudgetCategory = "revenue" | "expense" | "salary" | "bonus" | "asset" | "liability";
-type Task = { id: string; text: string; done: boolean };
-type MemberDetails = {
-  role: string;
-  salaryAmount: number;
-  salaryFrequency: "monthly" | "annual";
-  bonusAmount: number;
-  bonusMonth: string;
-  noteIds: string[];
-  color: string;
-};
-type MemberEditDraft = {
-  name: string;
-  role: string;
-  salaryAmount: string;
-  salaryFrequency: "monthly" | "annual";
-  bonusAmount: string;
-  bonusMonth: string;
-  noteIds: string[];
-  color: string;
-};
-type CompletionItem = { id: string; label: string; detail: string; value: string; search?: string; kind?: "folder" };
-type CompletionState = { kind: "person" | "note" | "finance"; query: string; start: number; selectedIndex: number };
-type GraphPoint = { x: number; y: number };
-type Project = {
-  id: string;
-  name: string;
-  description: string;
-  status: string;
-  members: string[];
-  memberDetails?: MemberDetails[];
-  entries: Entry[];
-  investments?: Investment[];
-  liabilities?: Liability[];
-  tasks: Task[];
-  icon?: string;
-  noteIds?: string[];
-  sourceNoteId?: string;
-};
-type TaggedPerson = {
-  id: string;
-  name: string;
-  memberIndex: number;
-  project: Project;
-  details: MemberDetails;
-};
-type Workspace = {
-  notes: Note[];
-  projects: Project[];
-  folders: string[];
-  folderColors: Record<string, string>;
-  graphPositions: Record<string, GraphPoint>;
-  workspaceName: string;
-  workspaceIcon?: string;
-  settings: { locale: Locale; theme: Theme; currency: string; openingBalance: number; vatRate: number };
-};
-type UpdateStatus = {
-  enabled: boolean;
-  latestVersion: string | null;
-  updateAvailable: boolean;
-};
 
 const updateCheckIntervalMs = 24 * 60 * 60 * 1000;
 const dismissedUpdateStorageKey = "crossvia-dismissed-update";
@@ -207,51 +103,16 @@ const emojiOptions = [
   "🎨", "🖌️", "🎭", "🎬", "🎵", "🎧", "📷", "🎤", "🎹", "🧩", "🕹️", "🎮",
   "🌱", "🍃", "🌍", "🌊", "🌤️", "🔥", "🌙", "🌻", "🏡", "🏗️", "🤝", "🏆",
 ];
-const noteColorOptions = [
-  { value: "mint", hex: "#79818a", english: "Graphite", french: "Gris graphite" },
-  { value: "blue", hex: "#7195bd", english: "Blue", french: "Bleu" },
-  { value: "coral", hex: "#d78a72", english: "Coral", french: "Corail" },
-  { value: "yellow", hex: "#c6a755", english: "Yellow", french: "Jaune" },
-  { value: "violet", hex: "#9b8cb5", english: "Violet", french: "Violet" },
-  { value: "pink", hex: "#c7809e", english: "Pink", french: "Rose" },
-] as const;
-
-function noteColorHex(value: string) {
-  return noteColorOptions.find((option) => option.value === value)?.hex ?? noteColorOptions[0].hex;
-}
-
-function normalizedLinkTarget(value: string) {
-  let decoded = value.split("|")[0].split("#")[0].trim().replace(/\\/g, "/");
-  try {
-    decoded = decodeURIComponent(decoded);
-  } catch {
-    // Keep malformed percent-encoding as literal link text.
-  }
-  return decoded.replace(/\.md$/i, "").toLocaleLowerCase();
-}
-
-function resolveNoteLink(target: string, notes: Note[]) {
-  const normalized = normalizedLinkTarget(target);
-  const basename = normalized.split("/").pop()?.replace(/[-_]+/g, " ") ?? normalized;
-  return notes.find((note) => normalizedLinkTarget(note.filePath ?? "") === normalized)
-    ?? notes.find((note) => note.title.toLocaleLowerCase() === normalized)
-    ?? notes.find((note) => note.title.toLocaleLowerCase() === basename);
-}
-
-function resolveFolderLink(target: string, folders: string[]) {
-  const normalized = normalizedLinkTarget(target).replace(/^folder:/i, "").replace(/\/+$/, "");
-  const basename = normalized.split("/").pop()?.replace(/[-_]+/g, " ") ?? normalized;
-  return folders.find((folder) => folder.toLocaleLowerCase() === normalized)
-    ?? folders.find((folder) => folder.toLocaleLowerCase() === basename);
-}
 
 const starter: Workspace = {
+  revision: 0,
   workspaceName: "My workspace",
   folders: [],
   folderColors: {},
   graphPositions: {},
   settings: { locale: "en", theme: "light", currency: "USD", openingBalance: 0, vatRate: 20 },
   notes: [],
+  events: [],
   projects: [],
 };
 
@@ -259,6 +120,37 @@ const words = {
   en: {
     notes: "Notes",
     projects: "Projects",
+    calendar: "Calendar",
+    scheduledDate: "Date",
+    calendarEyebrow: "YOUR DATES, IN CONTEXT",
+    calendarSubtitle: "See your dated notes across the month.",
+    calendarAgenda: "Agenda",
+    calendarEmpty: "Nothing scheduled. Add an event or date a note.",
+    calendarNoNotes: "Nothing scheduled for this day.",
+    calendarNewNote: "New note for this day",
+    calendarNewEvent: "New event",
+    calendarEditEvent: "Edit event",
+    calendarSaveEvent: "Save event",
+    calendarEventTitle: "Event title",
+    calendarEventDate: "Date",
+    calendarEventStartDate: "Start date",
+    calendarEventEndDate: "End date",
+    calendarEventStart: "Starts",
+    calendarEventEnd: "Ends",
+    calendarEventTimeZone: "Time zone",
+    calendarEventRecurrence: "Repeats",
+    calendarEventUntil: "Repeat until",
+    calendarNoRepeat: "Does not repeat",
+    calendarDaily: "Daily",
+    calendarWeekly: "Weekly",
+    calendarMonthly: "Monthly",
+    calendarYearly: "Yearly",
+    calendarDeleteEvent: "Delete event",
+    calendarDeleteConfirmation: "Delete this event?",
+    calendarInvalidTime: "The end time must be after the start time.",
+    calendarToday: "Today",
+    calendarPreviousMonth: "Previous month",
+    calendarNextMonth: "Next month",
     graph: "Graph",
     statistics: "Statistics",
     budget: "Budget",
@@ -275,7 +167,26 @@ const words = {
     markdown: "Markdown",
     livePreview: "Live preview",
     connections: "Connections",
+    backlinks: "Backlinks",
     noConnections: "No linked notes yet",
+    history: "History",
+    noHistory: "No previous versions",
+    restore: "Restore",
+    close: "Close",
+    loading: "Loading...",
+    taskDueDate: "Due date",
+    taskPriority: "Priority",
+    taskAssignee: "Assignee",
+    priorityLow: "Low",
+    priorityMedium: "Medium",
+    priorityHigh: "High",
+    searchAll: "All",
+    searchTitle: "Title",
+    searchContent: "Content",
+    searchFolder: "Folder",
+    commandPlaceholder: "Search actions and notes...",
+    workspaceConflictTitle: "This workspace changed in another tab",
+    workspaceConflictCopy: "Reload the latest version or download a backup of the current view.",
     updated: "Updated",
     newProject: "New project",
     overview: "Project overview",
@@ -475,7 +386,6 @@ const words = {
     projectLead: "Project lead",
     contributor: "Contributor",
     word: "words",
-    loading: "Opening workspace...",
     saving: "Saving to Markdown files...",
     saveError: "Could not save changes.",
     updateAvailable: "Crossvia {version} is available.",
@@ -487,6 +397,10 @@ const words = {
       renameNote: "Rename note",
     deleteFolder: "Delete empty folder",
     importMarkdown: "Import Markdown file",
+    backupWorkspace: "Download workspace backup",
+    restoreWorkspace: "Restore workspace backup",
+    confirmRestoreWorkspace: "Restore this backup? It replaces all notes and settings in the current workspace.",
+    backupError: "Could not create or restore the workspace backup.",
     exportNote: "Export note",
     exportMarkdown: "Markdown (.md)",
     exportHtml: "HTML (.html)",
@@ -553,6 +467,37 @@ const words = {
   fr: {
     notes: "Notes",
     projects: "Projets",
+    calendar: "Calendrier",
+    scheduledDate: "Date",
+    calendarEyebrow: "VOS DATES, EN CONTEXTE",
+    calendarSubtitle: "Retrouvez vos notes datées au fil du mois.",
+    calendarAgenda: "Agenda",
+    calendarEmpty: "Rien de prévu. Ajoutez un événement ou datez une note.",
+    calendarNoNotes: "Rien de prévu pour cette journée.",
+    calendarNewNote: "Nouvelle note pour cette journée",
+    calendarNewEvent: "Nouvel événement",
+    calendarEditEvent: "Modifier l’événement",
+    calendarSaveEvent: "Enregistrer l’événement",
+    calendarEventTitle: "Titre de l’événement",
+    calendarEventDate: "Date",
+    calendarEventStartDate: "Date de début",
+    calendarEventEndDate: "Date de fin",
+    calendarEventStart: "Début",
+    calendarEventEnd: "Fin",
+    calendarEventTimeZone: "Fuseau horaire",
+    calendarEventRecurrence: "Répétition",
+    calendarEventUntil: "Répéter jusqu’au",
+    calendarNoRepeat: "Ne se répète pas",
+    calendarDaily: "Chaque jour",
+    calendarWeekly: "Chaque semaine",
+    calendarMonthly: "Chaque mois",
+    calendarYearly: "Chaque année",
+    calendarDeleteEvent: "Supprimer l’événement",
+    calendarDeleteConfirmation: "Supprimer cet événement ?",
+    calendarInvalidTime: "L’heure de fin doit être après l’heure de début.",
+    calendarToday: "Aujourd’hui",
+    calendarPreviousMonth: "Mois précédent",
+    calendarNextMonth: "Mois suivant",
     graph: "Graphe",
     statistics: "Statistiques",
     budget: "Budget",
@@ -569,7 +514,26 @@ const words = {
     markdown: "Markdown",
     livePreview: "Aperçu en direct",
     connections: "Connexions",
+    backlinks: "Liens entrants",
     noConnections: "Aucune note liée pour le moment",
+    history: "Historique",
+    noHistory: "Aucune version précédente",
+    restore: "Restaurer",
+    close: "Fermer",
+    loading: "Chargement...",
+    taskDueDate: "Échéance",
+    taskPriority: "Priorité",
+    taskAssignee: "Responsable",
+    priorityLow: "Basse",
+    priorityMedium: "Moyenne",
+    priorityHigh: "Haute",
+    searchAll: "Tout",
+    searchTitle: "Titre",
+    searchContent: "Contenu",
+    searchFolder: "Dossier",
+    commandPlaceholder: "Rechercher une action ou une note...",
+    workspaceConflictTitle: "Cet espace a changé dans un autre onglet",
+    workspaceConflictCopy: "Rechargez la dernière version ou téléchargez une sauvegarde de la vue actuelle.",
     updated: "Modifié",
     newProject: "Nouveau projet",
     overview: "Vue du projet",
@@ -769,7 +733,6 @@ const words = {
     projectLead: "Responsable du projet",
     contributor: "Contributeur",
     word: "mots",
-    loading: "Ouverture de l’espace...",
     saving: "Enregistrement des fichiers Markdown...",
     saveError: "Impossible d’enregistrer les modifications.",
     updateAvailable: "Crossvia {version} est disponible.",
@@ -781,6 +744,10 @@ const words = {
       renameNote: "Renommer la note",
     deleteFolder: "Supprimer le dossier vide",
     importMarkdown: "Importer un fichier Markdown",
+    backupWorkspace: "Télécharger une sauvegarde de l’espace",
+    restoreWorkspace: "Restaurer une sauvegarde",
+    confirmRestoreWorkspace: "Restaurer cette sauvegarde ? Elle remplacera toutes les notes et réglages de l’espace actuel.",
+    backupError: "Impossible de créer ou restaurer la sauvegarde de l’espace.",
     exportNote: "Exporter la note",
     exportMarkdown: "Markdown (.md)",
     exportHtml: "HTML (.html)",
@@ -854,127 +821,6 @@ const graphPositions = [
   { x: 500, y: 430 },
   { x: 690, y: 350 },
 ];
-
-function projectTotal(entries: Entry[], kind: Entry["kind"]) {
-  return entries
-    .filter((entry) => entry.kind === kind)
-    .reduce(
-      (total, entry) =>
-        total + entry.amount * (entry.frequency === "monthly" ? 12 : 1),
-      0,
-    );
-}
-
-function normalizedMonthlyAmount(amount: number, frequency?: Entry["frequency"]) {
-  if (frequency === "monthly") return amount;
-  if (frequency === "annual") return amount / 12;
-  return 0;
-}
-
-function parseFinanceAmount(value: string) {
-  const amountText = value.trim().replace(/\s/g, "");
-  const normalizedAmount = amountText.includes(",") && amountText.includes(".")
-    ? amountText.lastIndexOf(",") > amountText.lastIndexOf(".")
-      ? amountText.replace(/\./g, "").replace(",", ".")
-      : amountText.replace(/,/g, "")
-    : amountText.replace(",", ".");
-  return Number(normalizedAmount);
-}
-
-function parseFinanceFrequency(value: string): Entry["frequency"] | null {
-  const frequency = value.trim().toLocaleLowerCase();
-  if (["monthly", "mensuel", "mensuelle"].includes(frequency)) return "monthly";
-  if (["annual", "annuel", "annuelle", "yearly"].includes(frequency)) return "annual";
-  if (["one-time", "one time", "once", "ponctuel", "ponctuelle", "unique"].includes(frequency)) return "one-time";
-  return null;
-}
-
-function defaultMemberDetails(index: number): MemberDetails {
-  return {
-    role: index === 0 ? "Project lead" : "Contributor",
-    salaryAmount: 0,
-    salaryFrequency: "annual",
-    bonusAmount: 0,
-    bonusMonth: "",
-    noteIds: [],
-    color: noteColorOptions[index % noteColorOptions.length].value,
-  };
-}
-
-function projectMemberDetails(project: Project, index: number): MemberDetails {
-  return { ...defaultMemberDetails(index), ...(project.memberDetails?.[index] ?? {}) };
-}
-
-function normalizeProject(project: Project): Project {
-  const members = Array.isArray(project.members) ? project.members : [];
-  return {
-    ...project,
-    members,
-    investments: Array.isArray(project.investments)
-      ? project.investments.filter((investment) => investment
-        && typeof investment.id === "string"
-        && typeof investment.label === "string"
-        && Number.isFinite(investment.amount)
-        && investment.amount > 0
-        && Number.isInteger(investment.usefulLifeMonths)
-        && investment.usefulLifeMonths > 0
-        && /^\d{4}-(0[1-9]|1[0-2])$/.test(investment.startMonth))
-      : [],
-    liabilities: Array.isArray(project.liabilities)
-      ? project.liabilities.filter((liability) => liability
-        && typeof liability.id === "string"
-        && typeof liability.label === "string"
-        && Number.isFinite(liability.balance)
-        && liability.balance > 0
-        && Number.isFinite(liability.monthlyPayment)
-        && liability.monthlyPayment >= 0)
-      : [],
-    memberDetails: members.map((_, index) => {
-      const details = project.memberDetails?.[index];
-      const bonusMonth = typeof details?.bonusMonth === "string" && /^\d{4}-(0[1-9]|1[0-2])$/.test(details.bonusMonth)
-        ? details.bonusMonth
-        : "";
-      const bonusAmount = bonusMonth && typeof details?.bonusAmount === "number"
-        && Number.isFinite(details.bonusAmount) && details.bonusAmount >= 0
-        ? details.bonusAmount
-        : 0;
-      return {
-        ...defaultMemberDetails(index),
-        ...details,
-        bonusAmount,
-        bonusMonth,
-        noteIds: Array.isArray(details?.noteIds) ? details.noteIds : [],
-      };
-    }),
-  };
-}
-
-function monthOffset(startMonth: string, targetMonth: string) {
-  const [startYear, startNumber] = startMonth.split("-").map(Number);
-  const [targetYear, targetNumber] = targetMonth.split("-").map(Number);
-  if (!startYear || !startNumber || !targetYear || !targetNumber) return -1;
-  return (targetYear - startYear) * 12 + targetNumber - startNumber;
-}
-
-function monthKeyOffset(offset: number) {
-  const date = new Date();
-  date.setDate(1);
-  date.setMonth(date.getMonth() + offset);
-  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}`;
-}
-
-function projectMemberSalaryTotal(project: Project) {
-  return project.members.reduce((total, _member, index) => {
-    const details = projectMemberDetails(project, index);
-    const bonusOffset = details.bonusMonth ? monthOffset(monthKeyOffset(0), details.bonusMonth) : -1;
-    const projectedBonus = bonusOffset >= 0 && bonusOffset < 12 ? details.bonusAmount : 0;
-    return total + details.salaryAmount * (details.salaryFrequency === "monthly" ? 12 : 1) + projectedBonus;
-  }, 0);
-}
-
-function projectNoteIds(project: Project) {
-  return Array.from(new Set([...(project.noteIds ?? []), ...(project.sourceNoteId ? [project.sourceNoteId] : [])]));
-}
 
 function escapeRegex(value: string) {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -1217,22 +1063,52 @@ function isRootFolder(folder: string) {
   return folder === "Unfiled" || folder === "Sans dossier";
 }
 
-async function apiRequest<T>(url: string, options?: RequestInit): Promise<T> {
-  const response = await fetch(url, options);
-  const payload = await response.json().catch(() => ({}));
-  if (!response.ok)
-    throw new Error(payload.error || `Request failed (${response.status})`);
-  return payload as T;
+function localIsoDate(date: Date) {
+  const year = date.getFullYear();
+  const month = String(date.getMonth() + 1).padStart(2, "0");
+  const day = String(date.getDate()).padStart(2, "0");
+  return `${year}-${month}-${day}`;
 }
 
-function spaceApiUrl(url: string, spaceId: string) {
-  const separator = url.includes("?") ? "&" : "?";
-  return `${url}${separator}space=${encodeURIComponent(spaceId)}`;
+const browserTimeZone = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+const supportedTimeZones = Intl as typeof Intl & { supportedValuesOf?: (key: "timeZone") => string[] };
+const calendarTimeZones = Array.from(new Set([
+  browserTimeZone,
+  "UTC",
+  ...(supportedTimeZones.supportedValuesOf?.("timeZone") ?? ["UTC", "America/New_York", "Europe/London", "Europe/Paris", "Asia/Tokyo"]),
+])).sort((left, right) => left.localeCompare(right));
+
+function newCalendarEventDraft(date: string): CalendarEventDraft {
+  return {
+    title: "",
+    date,
+    endDate: date,
+    startTime: "09:00",
+    endTime: "10:00",
+    timeZone: browserTimeZone,
+    recurrence: "none",
+    recurrenceUntil: "",
+  };
 }
 
-function spaceApiRequest<T>(url: string, spaceId: string, options?: RequestInit) {
-  return apiRequest<T>(spaceApiUrl(url, spaceId), options);
+function calendarEventOccursOn(event: CalendarEvent, date: string) {
+  if (event.recurrence === "none" && event.endDate) {
+    return date >= event.date && date <= event.endDate;
+  }
+  if (date < event.date || (event.recurrenceUntil && date > event.recurrenceUntil)) return false;
+  if (event.recurrence === "none") return date === event.date;
+  const eventStart = new Date(`${event.date}T00:00:00Z`);
+  const occurrence = new Date(`${date}T00:00:00Z`);
+  const dayDifference = (occurrence.getTime() - eventStart.getTime()) / 86400000;
+  if (event.recurrence === "daily") return true;
+  if (event.recurrence === "weekly") return dayDifference % 7 === 0;
+  if (event.recurrence === "monthly") {
+    return occurrence.getUTCDate() === eventStart.getUTCDate();
+  }
+  return occurrence.getUTCMonth() === eventStart.getUTCMonth()
+    && occurrence.getUTCDate() === eventStart.getUTCDate();
 }
+
 
 function App() {
   const [workspace, setWorkspace] = useState<Workspace>(() => ({
@@ -1248,11 +1124,20 @@ function App() {
   const [view, setView] = useState<View>(() => {
     try {
       const saved = window.localStorage.getItem("crossvia-view");
-      return saved === "notes" || saved === "projects" || saved === "graph" || saved === "statistics" || saved === "budget" ? saved : "notes";
+      return saved === "notes" || saved === "projects" || saved === "calendar" || saved === "graph" || saved === "statistics" || saved === "budget" ? saved : "notes";
     } catch {
       return "notes";
     }
   });
+  const [calendarDate, setCalendarDate] = useState(() => localIsoDate(new Date()));
+  const [calendarMonth, setCalendarMonth] = useState(() => {
+    const today = new Date();
+    return new Date(today.getFullYear(), today.getMonth(), 1);
+  });
+  const [calendarEventFormOpen, setCalendarEventFormOpen] = useState(false);
+  const [editingCalendarEventId, setEditingCalendarEventId] = useState("");
+  const [calendarEventError, setCalendarEventError] = useState("");
+  const [calendarEventDraft, setCalendarEventDraft] = useState<CalendarEventDraft>(() => newCalendarEventDraft(localIsoDate(new Date())));
   const [markdownPaneView, setMarkdownPaneView] = useState<"preview" | "graph">("preview");
   const [selectedNoteId, setSelectedNoteId] = useState("welcome");
   const [selectedProjectId, setSelectedProjectId] = useState(() => {
@@ -1263,9 +1148,18 @@ function App() {
     }
   });
   const [loaded, setLoaded] = useState(false);
-  const [saveState, setSaveState] = useState<"saved" | "saving" | "error">(
+  const [isOnline, setIsOnline] = useState(() => navigator.onLine);
+  const [saveState, setSaveState] = useState<"saved" | "saving" | "pending" | "error">(
     "saved",
   );
+  const [workspaceConflict, setWorkspaceConflict] = useState(false);
+  const [noteConflict, setNoteConflict] = useState<string>("");
+  const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
+  const [commandQuery, setCommandQuery] = useState("");
+  const [searchScope, setSearchScope] = useState<"all" | "title" | "content" | "folder">("all");
+  const [taskDueDate, setTaskDueDate] = useState("");
+  const [taskPriority, setTaskPriority] = useState<"low" | "medium" | "high">("medium");
+  const [taskAssignee, setTaskAssignee] = useState("");
   const [dirtyNoteIds, setDirtyNoteIds] = useState<string[]>([]);
   const [retryToken, setRetryToken] = useState(0);
   const [installedVersion, setInstalledVersion] = useState<string | null>(null);
@@ -1278,6 +1172,7 @@ function App() {
     }
   });
   const [query, setQuery] = useState("");
+  const deferredQuery = useDeferredValue(query);
   const [budgetProjectFilter, setBudgetProjectFilter] = useState("all");
   const [budgetCategoryFilter, setBudgetCategoryFilter] = useState("all");
   const [budgetTaxMode, setBudgetTaxMode] = useState<BudgetTaxMode>("ht");
@@ -1326,8 +1221,10 @@ function App() {
   );
   const [collapsedFolders, setCollapsedFolders] = useState<string[]>([]);
   const importInput = useRef<HTMLInputElement>(null);
+  const backupInput = useRef<HTMLInputElement>(null);
   const markdownInput = useRef<HTMLTextAreaElement>(null);
   const markdownOutputPane = useRef<HTMLElement>(null);
+  const workspaceRevisionRef = useRef(0);
   const [completion, setCompletion] = useState<CompletionState | null>(null);
   const [noteFinanceFormOpen, setNoteFinanceFormOpen] = useState(false);
   const [noteFinanceDraft, setNoteFinanceDraft] = useState(() => ({
@@ -1451,21 +1348,69 @@ function App() {
         .filter((item) => `${item.label} ${item.detail} ${(item as CompletionItem).search ?? ""}`.toLocaleLowerCase().includes(completion.query.toLocaleLowerCase()))
         .slice(0, 7)
     : [];
-  const sidebarNotes = view === "projects" && selectedProject
-    ? workspace.notes.filter((note) => projectNoteIds(selectedProject).includes(note.id))
-    : workspace.notes;
-  const filteredNotes = sidebarNotes.filter((note) =>
-    `${note.title} ${note.folder} ${note.content}`
-      .toLowerCase()
-      .includes(query.toLowerCase()),
+  const sidebarNotes = useMemo(() =>
+    view === "projects" && selectedProject
+      ? workspace.notes.filter((note) => projectNoteIds(selectedProject).includes(note.id))
+      : workspace.notes,
+  [view, selectedProject, workspace.notes]);
+  const calendarWeekStartsMonday = locale === "fr";
+  const calendarMonthLength = new Date(calendarMonth.getFullYear(), calendarMonth.getMonth() + 1, 0).getDate();
+  const calendarLeadingDays = (calendarMonth.getDay() - (calendarWeekStartsMonday ? 1 : 0) + 7) % 7;
+  const calendarCells = Array.from(
+    { length: Math.ceil((calendarLeadingDays + calendarMonthLength) / 7) * 7 },
+    (_value, index) => new Date(calendarMonth.getFullYear(), calendarMonth.getMonth(), index - calendarLeadingDays + 1),
   );
-  const sidebarFolders = view === "projects" && selectedProject
-    ? Array.from(new Set(sidebarNotes.flatMap((note) => {
-        if (isRootFolder(note.folder)) return [];
-        const segments = note.folder.split("/");
-        return segments.map((_segment, index) => segments.slice(0, index + 1).join("/"));
-      }))).sort((left, right) => left.localeCompare(right))
-    : folders;
+  const calendarWeekdays = Array.from({ length: 7 }, (_value, index) =>
+    new Intl.DateTimeFormat(locale === "fr" ? "fr-FR" : "en-US", { weekday: "short" })
+      .format(new Date(2023, 0, index + (calendarWeekStartsMonday ? 2 : 1)))
+      .replace(/\.$/, ""),
+  );
+  const calendarNotesByDate = new Map<string, Note[]>();
+  workspace.notes.forEach((note) => {
+    if (!note.date) return;
+    calendarNotesByDate.set(note.date, [...(calendarNotesByDate.get(note.date) ?? []), note]);
+  });
+  const calendarEventsByDate = new Map<string, CalendarEvent[]>();
+  calendarCells.forEach((day) => {
+    const isoDate = localIsoDate(day);
+    const events = workspace.events
+      .filter((event) => calendarEventOccursOn(event, isoDate))
+      .sort((left, right) => left.startTime.localeCompare(right.startTime));
+    if (events.length) calendarEventsByDate.set(isoDate, events);
+  });
+  const selectedCalendarNotes = calendarNotesByDate.get(calendarDate) ?? [];
+  const selectedCalendarEvents = workspace.events
+    .filter((event) => calendarEventOccursOn(event, calendarDate))
+    .sort((left, right) => left.startTime.localeCompare(right.startTime));
+  const selectedCalendarLabel = new Intl.DateTimeFormat(locale === "fr" ? "fr-FR" : "en-US", {
+    weekday: "long",
+    day: "numeric",
+    month: "long",
+    year: "numeric",
+  }).format(new Date(`${calendarDate}T12:00:00`));
+  const filteredNotes = useMemo(() => {
+    const normalizedQuery = deferredQuery.trim().toLocaleLowerCase();
+    if (!normalizedQuery) return sidebarNotes;
+    return sidebarNotes.filter((note) => {
+      const haystack = searchScope === "title"
+        ? note.title
+        : searchScope === "folder"
+          ? note.folder
+          : searchScope === "content"
+            ? note.content
+            : `${note.title} ${note.folder} ${note.content}`;
+      return haystack.toLocaleLowerCase().includes(normalizedQuery);
+    });
+  }, [sidebarNotes, deferredQuery, searchScope]);
+  const sidebarFolders = useMemo(() =>
+    view === "projects" && selectedProject
+      ? Array.from(new Set(sidebarNotes.flatMap((note) => {
+          if (isRootFolder(note.folder)) return [];
+          const segments = note.folder.split("/");
+          return segments.map((_segment, index) => segments.slice(0, index + 1).join("/"));
+        }))).sort((left, right) => left.localeCompare(right))
+      : folders,
+  [view, selectedProject, sidebarNotes, folders]);
   const rootNotes = filteredNotes.filter((note) => isRootFolder(note.folder));
   const formatMoney = (amount: number) =>
     new Intl.NumberFormat(locale === "fr" ? "fr-FR" : "en-US", {
@@ -1873,7 +1818,9 @@ function App() {
         const hydrated = {
           ...starter,
           ...data,
+          revision: data.revision ?? 0,
           notes: loadedNotes,
+          events: data.events ?? [],
           projects: loadedProjects,
           workspaceIcon: data.workspaceIcon ?? "",
           settings: { ...starter.settings, ...data.settings },
@@ -1881,6 +1828,7 @@ function App() {
           folderColors: data.folderColors ?? {},
           graphPositions: data.graphPositions ?? {},
         };
+        workspaceRevisionRef.current = hydrated.revision ?? 0;
         setWorkspace(hydrated);
         setLocale(hydrated.settings.locale);
         setTheme(hydrated.settings.theme);
@@ -1913,6 +1861,44 @@ function App() {
   }, [locale]);
 
   useEffect(() => {
+    const updateConnection = () => {
+      setIsOnline(navigator.onLine);
+      if (navigator.onLine) {
+        void flushMutationQueue(() => setSaveState("saved"));
+      }
+    };
+    window.addEventListener("online", updateConnection);
+    window.addEventListener("offline", updateConnection);
+    return () => {
+      window.removeEventListener("online", updateConnection);
+      window.removeEventListener("offline", updateConnection);
+    };
+  }, []);
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
+        event.preventDefault();
+        setCommandPaletteOpen((open) => !open);
+      }
+      if (event.key === "Escape") setCommandPaletteOpen(false);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
+
+  useEffect(() => {
+    if (!("BroadcastChannel" in window)) return;
+    const channel = new BroadcastChannel(`crossvia:${selectedSpaceId}:notes`);
+    channel.onmessage = (event: MessageEvent<{ noteId: string; from: string }>) => {
+      if (event.data.noteId && event.data.noteId === selectedNoteId && event.data.from !== crypto.randomUUID()) {
+        setNoteConflict(event.data.noteId);
+      }
+    };
+    return () => channel.close();
+  }, [selectedSpaceId, selectedNoteId]);
+
+  useEffect(() => {
     window.localStorage.setItem("crossvia-view", view);
   }, [view]);
 
@@ -1925,21 +1911,41 @@ function App() {
     const timer = window.setTimeout(async () => {
       setSaveState("saving");
       try {
-        await spaceApiRequest("/api/workspace", selectedSpaceId, {
+        const payload = {
+          revision: workspaceRevisionRef.current,
+          workspaceName: workspace.workspaceName,
+          workspaceIcon: workspace.workspaceIcon,
+          events: workspace.events,
+          projects: workspace.projects,
+          folderColors: workspace.folderColors,
+          graphPositions: workspace.graphPositions,
+          settings: { ...workspace.settings, locale, theme },
+        };
+        const saved = await spaceApiRequest<{ ok: true; revision: number }>("/api/workspace", selectedSpaceId, {
           method: "PUT",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            workspaceName: workspace.workspaceName,
-            workspaceIcon: workspace.workspaceIcon,
-            projects: workspace.projects,
-            folderColors: workspace.folderColors,
-            graphPositions: workspace.graphPositions,
-            settings: { ...workspace.settings, locale, theme },
-          }),
+          body: JSON.stringify(payload),
         });
+        workspaceRevisionRef.current = saved.revision;
+        setWorkspace((current) => ({ ...current, revision: saved.revision }));
         setSaveState("saved");
-      } catch {
-        setSaveState("error");
+      } catch (error) {
+        if (error instanceof ApiError && error.status === 409) {
+          setWorkspaceConflict(true);
+          setSaveState("error");
+          return;
+        }
+        await queueMutation(spaceApiUrl("/api/workspace", selectedSpaceId), "PUT", {
+          revision: workspaceRevisionRef.current,
+          workspaceName: workspace.workspaceName,
+          workspaceIcon: workspace.workspaceIcon,
+          events: workspace.events,
+          projects: workspace.projects,
+          folderColors: workspace.folderColors,
+          graphPositions: workspace.graphPositions,
+          settings: { ...workspace.settings, locale, theme },
+        }, `workspace:${selectedSpaceId}`);
+        setSaveState("pending");
       }
     }, 250);
     return () => window.clearTimeout(timer);
@@ -1947,6 +1953,7 @@ function App() {
     loaded,
     workspace.workspaceName,
     workspace.workspaceIcon,
+    workspace.events,
     workspace.projects,
     workspace.folderColors,
     workspace.graphPositions,
@@ -1985,7 +1992,10 @@ function App() {
         );
         setSaveState("saved");
       } catch {
-        setSaveState("error");
+        await Promise.all(notesToSave.map((note) =>
+          queueMutation(spaceApiUrl(`/api/notes/${encodeURIComponent(note.id)}`, selectedSpaceId), "PUT", note, `note:${selectedSpaceId}:${note.id}`),
+        ));
+        setSaveState("pending");
       }
     }, 450);
     return () => window.clearTimeout(timer);
@@ -2005,13 +2015,22 @@ function App() {
           });
         });
     };
+    const warnBeforeUnload = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      event.returnValue = "";
+    };
     window.addEventListener("pagehide", savePendingNotes);
-    return () => window.removeEventListener("pagehide", savePendingNotes);
+    window.addEventListener("beforeunload", warnBeforeUnload);
+    return () => {
+      window.removeEventListener("pagehide", savePendingNotes);
+      window.removeEventListener("beforeunload", warnBeforeUnload);
+    };
   }, [loaded, dirtyNoteIds, workspace.notes, selectedSpaceId]);
 
   async function createNote(
     folderOrEvent?: string | MouseEvent<HTMLButtonElement>,
     projectId?: string,
+    scheduledDate?: string,
   ) {
     const folder =
       typeof folderOrEvent === "string" ? folderOrEvent : "Unfiled";
@@ -2024,6 +2043,7 @@ function App() {
           folder,
           color: "mint",
           content: "",
+          date: scheduledDate,
         }),
       });
       setWorkspace((current) => ({
@@ -2052,6 +2072,103 @@ function App() {
   function createProjectNote() {
     if (!selectedProject) return;
     void createNote(projectFolderPath(selectedProject), selectedProject.id);
+  }
+
+  function openCalendarEventForm(event?: CalendarEvent, startDate = calendarDate, endDate = startDate) {
+    setCalendarEventError("");
+    setEditingCalendarEventId(event?.id ?? "");
+    setCalendarEventDraft(event
+      ? { ...event, endDate: event.endDate ?? event.date, recurrenceUntil: event.recurrenceUntil ?? "" }
+      : { ...newCalendarEventDraft(startDate), endDate });
+    setCalendarEventFormOpen(true);
+  }
+
+  function moveCalendarMonth(offset: number) {
+    const nextMonth = new Date(calendarMonth.getFullYear(), calendarMonth.getMonth() + offset, 1);
+    const selectedDay = Number(calendarDate.slice(-2));
+    const lastDay = new Date(nextMonth.getFullYear(), nextMonth.getMonth() + 1, 0).getDate();
+    setCalendarMonth(nextMonth);
+    setCalendarDate(localIsoDate(new Date(nextMonth.getFullYear(), nextMonth.getMonth(), Math.min(selectedDay, lastDay))));
+  }
+
+  function saveCalendarEvent(formEvent: FormEvent<HTMLFormElement>) {
+    formEvent.preventDefault();
+    if (calendarEventDraft.endDate < calendarEventDraft.date) {
+      setCalendarEventError(locale === "fr" ? "La date de fin doit être après la date de début." : "The end date must be on or after the start date.");
+      return;
+    }
+    if (calendarEventDraft.endTime <= calendarEventDraft.startTime) {
+      setCalendarEventError(t.calendarInvalidTime);
+      return;
+    }
+    const savedEvent: CalendarEvent = {
+      id: editingCalendarEventId || crypto.randomUUID(),
+      title: calendarEventDraft.title.trim(),
+      date: calendarEventDraft.date,
+      ...(calendarEventDraft.endDate !== calendarEventDraft.date ? { endDate: calendarEventDraft.endDate } : {}),
+      startTime: calendarEventDraft.startTime,
+      endTime: calendarEventDraft.endTime,
+      timeZone: calendarEventDraft.timeZone,
+      recurrence: calendarEventDraft.recurrence,
+      ...(calendarEventDraft.recurrence !== "none" && calendarEventDraft.recurrenceUntil
+        ? { recurrenceUntil: calendarEventDraft.recurrenceUntil }
+        : {}),
+    };
+    setWorkspace((current) => ({
+      ...current,
+      events: editingCalendarEventId
+        ? current.events.map((event) => event.id === editingCalendarEventId ? savedEvent : event)
+        : [...current.events, savedEvent],
+    }));
+    setCalendarDate(savedEvent.date);
+    setCalendarMonth(new Date(`${savedEvent.date}T12:00:00`));
+    setCalendarEventFormOpen(false);
+    setEditingCalendarEventId("");
+    setCalendarEventError("");
+  }
+
+  function moveCalendarEvent(eventId: string, targetDate: string) {
+    setWorkspace((current) => ({
+      ...current,
+      events: current.events.map((event) => {
+        if (event.id !== eventId) return event;
+        const start = new Date(`${event.date}T12:00:00`);
+        const target = new Date(`${targetDate}T12:00:00`);
+        const offset = Math.round((target.getTime() - start.getTime()) / 86400000);
+        const shiftDate = (date: string) => {
+          const shifted = new Date(`${date}T12:00:00`);
+          shifted.setDate(shifted.getDate() + offset);
+          return localIsoDate(shifted);
+        };
+        return {
+          ...event,
+          date: targetDate,
+          ...(event.endDate ? { endDate: shiftDate(event.endDate) } : {}),
+          ...(event.recurrenceUntil ? { recurrenceUntil: shiftDate(event.recurrenceUntil) } : {}),
+        };
+      }),
+    }));
+    setCalendarDate(targetDate);
+  }
+
+  function deleteCalendarEvent(eventId: string) {
+    if (!window.confirm(t.calendarDeleteConfirmation)) return;
+    setWorkspace((current) => ({
+      ...current,
+      events: current.events.filter((event) => event.id !== eventId),
+    }));
+    if (editingCalendarEventId === eventId) {
+      setCalendarEventFormOpen(false);
+      setEditingCalendarEventId("");
+    }
+  }
+
+  function calendarRecurrenceLabel(recurrence: CalendarRecurrence) {
+    return recurrence === "daily" ? t.calendarDaily
+      : recurrence === "weekly" ? t.calendarWeekly
+        : recurrence === "monthly" ? t.calendarMonthly
+          : recurrence === "yearly" ? t.calendarYearly
+            : t.calendarNoRepeat;
   }
 
   async function createSpace(event: FormEvent<HTMLFormElement>) {
@@ -2193,6 +2310,53 @@ function App() {
       const folderColors = Object.fromEntries(Object.entries(workspace.folderColors)
         .filter(([path]) => path !== folder && !path.startsWith(`${folder}/`)));
       setWorkspace({ ...next, folderColors });
+    } catch {
+      setSaveState("error");
+    }
+  }
+
+  async function downloadWorkspaceBackup() {
+    try {
+      const response = await fetch(spaceApiUrl("/api/backup", selectedSpaceId));
+      if (!response.ok) throw new Error(t.backupError);
+      const blob = await response.blob();
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = `crossvia-${selectedSpaceId}-${new Date().toISOString().slice(0, 10)}.json`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      URL.revokeObjectURL(url);
+    } catch {
+      setSaveState("error");
+    }
+  }
+
+  async function restoreWorkspaceBackup(file: File) {
+    if (!window.confirm(t.confirmRestoreWorkspace)) return;
+    try {
+      const restored = await spaceApiRequest<Workspace>("/api/backup", selectedSpaceId, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: await file.text(),
+      });
+      const hydrated = {
+        ...starter,
+        ...restored,
+        notes: restored.notes ?? [],
+        projects: (restored.projects ?? []).map(normalizeProject),
+        workspaceIcon: restored.workspaceIcon ?? "",
+        settings: { ...starter.settings, ...restored.settings },
+        folders: restored.folders ?? [],
+        folderColors: restored.folderColors ?? {},
+        graphPositions: restored.graphPositions ?? {},
+      };
+      setWorkspace(hydrated);
+      setLocale(hydrated.settings.locale);
+      setTheme(hydrated.settings.theme);
+      setSelectedNoteId(hydrated.notes[0]?.id ?? "");
+      setSaveState("saved");
     } catch {
       setSaveState("error");
     }
@@ -2382,6 +2546,18 @@ function App() {
   }
 
   function updateNoteById(noteId: string, patch: Partial<Note>) {
+    if ("BroadcastChannel" in window) {
+      const channel = new BroadcastChannel(`crossvia:${selectedSpaceId}:notes`);
+      channel.postMessage({ noteId, from: crypto.randomUUID() });
+      channel.close();
+    }
+    try {
+      if (patch.content !== undefined) {
+        window.localStorage.setItem(`crossvia-draft:${selectedSpaceId}:${noteId}`, patch.content);
+      }
+    } catch {
+      // Draft recovery is best-effort when browser storage is unavailable.
+    }
     setDirtyNoteIds((current) =>
       current.includes(noteId)
         ? current
@@ -2856,6 +3032,9 @@ function App() {
       id: `task-${Date.now()}`,
       text: taskDraft.trim(),
       done: false,
+      dueDate: taskDueDate || undefined,
+      priority: taskPriority,
+      assignee: taskAssignee.trim() || undefined,
     };
     setWorkspace((current) => ({
       ...current,
@@ -2866,6 +3045,19 @@ function App() {
       ),
     }));
     setTaskDraft("");
+    setTaskDueDate("");
+    setTaskPriority("medium");
+    setTaskAssignee("");
+  }
+
+  function updateTask(taskId: string, patch: Partial<Task>) {
+    if (!selectedProject) return;
+    setWorkspace((current) => ({
+      ...current,
+      projects: current.projects.map((project) => project.id === selectedProject.id
+        ? { ...project, tasks: (project.tasks ?? []).map((task) => task.id === taskId ? { ...task, ...patch } : task) }
+        : project),
+    }));
   }
 
   function toggleTask(taskId: string) {
@@ -3046,6 +3238,12 @@ function App() {
     setSelectedNoteId(remaining[0]?.id ?? "");
   }
 
+  const noteBacklinks = selectedNote
+    ? workspace.notes.filter((note) => note.id !== selectedNote.id && Array.from(note.content.matchAll(/\[\[([^\]]+)\]\]/g)).some((match) => {
+        const target = resolveNoteLink(match[1], workspace.notes);
+        return target?.id === selectedNote.id;
+      }))
+    : [];
   const noteLinks = selectedNote
     ? Array.from(
         selectedNote.content.matchAll(/\[\[([^\]]+)\]\]/g),
@@ -3158,8 +3356,51 @@ function App() {
       }
     }
 
+  const commandResults = workspace.notes
+    .filter((note) => `${note.title} ${note.folder}`.toLocaleLowerCase().includes(commandQuery.toLocaleLowerCase().trim()))
+    .slice(0, 8);
+
   return (
     <div className={`app-shell ${theme === "dark" ? "theme-dark" : ""}`}>
+      {workspaceConflict && (
+        <div className="conflict-backdrop" role="dialog" aria-modal="true" aria-labelledby="workspace-conflict-title">
+          <div className="conflict-dialog">
+            <h2 id="workspace-conflict-title">{t.workspaceConflictTitle}</h2>
+            <p>{t.workspaceConflictCopy}</p>
+            <div className="conflict-actions">
+              <button type="button" className="secondary-button" onClick={() => void downloadWorkspaceBackup()}>{t.backupWorkspace}</button>
+              <button type="button" className="primary-button" onClick={() => window.location.reload()}>{locale === "fr" ? "Recharger" : "Reload"}</button>
+            </div>
+          </div>
+        </div>
+      )}
+      {noteConflict && (
+        <div className="conflict-toast" role="alert">
+          <span>{locale === "fr" ? "Cette note a été modifiée dans un autre onglet." : "This note was changed in another tab."}</span>
+          <button type="button" className="secondary-button" onClick={async () => {
+            const latest = await spaceApiRequest<Note>(`/api/notes/${encodeURIComponent(noteConflict)}`, selectedSpaceId);
+            setWorkspace((current) => ({ ...current, notes: current.notes.map((note) => note.id === latest.id ? latest : note) }));
+            setNoteConflict("");
+          }}>{locale === "fr" ? "Recharger la note" : "Reload note"}</button>
+          <button type="button" className="icon-button mini-icon" aria-label={t.close} onClick={() => setNoteConflict("")}><X size={14} /></button>
+        </div>
+      )}
+      {commandPaletteOpen && (
+        <div className="command-backdrop" role="dialog" aria-modal="true" aria-label={t.commandPlaceholder} onMouseDown={(event) => { if (event.target === event.currentTarget) setCommandPaletteOpen(false); }}>
+          <div className="command-palette">
+            <div className="command-input-row"><Search size={16} /><input autoFocus value={commandQuery} onChange={(event) => setCommandQuery(event.target.value)} placeholder={t.commandPlaceholder} /></div>
+            <div className="command-results">
+              <button type="button" onClick={() => { setCommandPaletteOpen(false); void createNote(); }}><Plus size={15} /><span>{t.newNote}</span><kbd>New</kbd></button>
+              {([['projects', t.projects], ['calendar', t.calendar], ['graph', t.graph], ['statistics', t.statistics], ['budget', t.budget]] as Array<[View, string]>).filter(([, label]) => label.toLocaleLowerCase().includes(commandQuery.toLocaleLowerCase())).map(([nextView, label]) => (
+                <button type="button" key={nextView} onClick={() => { setView(nextView); setCommandPaletteOpen(false); }}><ChevronRight size={15} /><span>{label}</span></button>
+              ))}
+              {commandResults.map((note) => (
+                <button type="button" key={note.id} onClick={() => { setSelectedNoteId(note.id); setView('notes'); setCommandPaletteOpen(false); }}><FileText size={15} /><span><strong>{note.title}</strong><small>{note.folder}</small></span></button>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
       <aside className={`sidebar ${mobileOpen ? "sidebar-open" : ""} ${sidebarCollapsed ? "sidebar-collapsed" : ""}`}>
         <div className="brand-row">
           <div className="brand-mark" aria-hidden="true">
@@ -3255,50 +3496,80 @@ function App() {
               <select
                 className="workspace-select"
                 value={selectedSpaceId}
+                title={spaces.find((space) => space.id === selectedSpaceId)?.name ?? ""}
                 aria-label={t.workspace}
                 disabled={!loaded || dirtyNoteIds.length > 0}
                 onChange={(event) => setSelectedSpaceId(event.target.value)}
               >
                 {spaces.map((space) => (
-                  <option key={space.id} value={space.id}>
-                    {space.icon ? `${space.icon} ${space.name}` : space.name}
-                  </option>
+                  <option key={space.id} value={space.id}>{space.name}</option>
                 ))}
               </select>
               <span>{t.workspace}</span>
             </div>
           )}
-          <button
-            className="icon-button mini-icon workspace-add"
-            title={t.newSpace}
-            aria-label={t.newSpace}
-            onClick={() => setSpaceFormOpen((open) => !open)}
-          >
-            <Plus size={14} />
-          </button>
-          <button
-            className="icon-button mini-icon workspace-rename"
-            title={t.renameWorkspace}
-            aria-label={t.renameWorkspace}
-            onClick={() => {
-              setWorkspaceNameDraft(workspace.workspaceName);
-              setEditingWorkspaceName(true);
-            }}
-          >
-            <Pencil size={13} />
-          </button>
-          {selectedSpaceId !== "camping" && spaces.length > 1 && (
+          <div className="workspace-actions">
             <button
-              className="icon-button mini-icon workspace-delete"
-              type="button"
-              title={t.deleteWorkspace}
-              aria-label={`${t.deleteWorkspace}: ${spaces.find((space) => space.id === selectedSpaceId)?.name ?? ""}`}
-              disabled={!loaded || dirtyNoteIds.length > 0}
-              onClick={() => void deleteCurrentWorkspace()}
+              className="icon-button mini-icon workspace-add"
+              title={t.newSpace}
+              aria-label={t.newSpace}
+              onClick={() => setSpaceFormOpen((open) => !open)}
             >
-              <Trash2 size={13} />
+              <Plus size={14} />
             </button>
-          )}
+            <button
+              className="icon-button mini-icon workspace-rename"
+              title={t.renameWorkspace}
+              aria-label={t.renameWorkspace}
+              onClick={() => {
+                setWorkspaceNameDraft(workspace.workspaceName);
+                setEditingWorkspaceName(true);
+              }}
+            >
+              <Pencil size={13} />
+            </button>
+            <button
+              className="icon-button mini-icon workspace-backup"
+              type="button"
+              title={t.backupWorkspace}
+              aria-label={t.backupWorkspace}
+              onClick={() => void downloadWorkspaceBackup()}
+            >
+              <Download size={13} />
+            </button>
+            <button
+              className="icon-button mini-icon workspace-restore"
+              type="button"
+              title={t.restoreWorkspace}
+              aria-label={t.restoreWorkspace}
+              onClick={() => backupInput.current?.click()}
+            >
+              <Upload size={13} />
+            </button>
+            {selectedSpaceId !== "camping" && spaces.length > 1 && (
+              <button
+                className="icon-button mini-icon workspace-delete"
+                type="button"
+                title={t.deleteWorkspace}
+                aria-label={`${t.deleteWorkspace}: ${spaces.find((space) => space.id === selectedSpaceId)?.name ?? ""}`}
+                disabled={!loaded || dirtyNoteIds.length > 0}
+                onClick={() => void deleteCurrentWorkspace()}
+              >
+                <Trash2 size={13} />
+              </button>
+            )}
+          </div>
+          <input
+            ref={backupInput}
+            className="hidden-file-input"
+            type="file"
+            accept="application/json,.json"
+            onChange={(event) => {
+              const file = event.target.files?.[0];
+              if (file) void restoreWorkspaceBackup(file);
+              event.currentTarget.value = "";
+            }}
+          />
         </div>
         {spaceFormOpen && (
           <form className="space-create-form" onSubmit={createSpace}>
@@ -3363,6 +3634,19 @@ function App() {
             <FolderKanban size={17} />
             <span>{t.projects}</span>
             <span className="nav-count">{workspace.projects.length}</span>
+          </button>
+          <button
+            className={`nav-item ${view === "calendar" ? "nav-active" : ""}`}
+            title={t.calendar}
+            aria-label={t.calendar}
+            onClick={() => {
+              setView("calendar");
+              setMobileOpen(false);
+            }}
+          >
+            <CalendarDays size={17} />
+            <span>{t.calendar}</span>
+            <span className="nav-count">{workspace.events.length + workspace.notes.filter((note) => note.date).length}</span>
           </button>
           <button
             className={`nav-item ${view === "graph" ? "nav-active" : ""}`}
@@ -3496,6 +3780,11 @@ function App() {
             </button>
           )}
         </label>
+        <div className="search-scopes" role="group" aria-label={t.search}>
+          {([['all', t.searchAll], ['title', t.searchTitle], ['content', t.searchContent], ['folder', t.searchFolder]] as Array<["all" | "title" | "content" | "folder", string]>).map(([scope, label]) => (
+            <button type="button" key={scope} className={searchScope === scope ? "active" : ""} aria-pressed={searchScope === scope} onClick={() => setSearchScope(scope)}>{label}</button>
+          ))}
+        </div>
         <details className="folder-color-panel">
           <summary><Palette size={14} />{t.folderColor}</summary>
           <div className="folder-color-controls">
@@ -3750,6 +4039,11 @@ function App() {
         />
       )}
       <section className="main-shell">
+        {!isOnline && (
+          <div className="offline-notice" role="status" aria-live="polite">
+            {locale === "fr" ? "Hors ligne — vos modifications restent sur cet appareil." : "Offline — your changes stay on this device."}
+          </div>
+        )}
         {availableVersion && availableVersion !== dismissedUpdateVersion && (
           <div className="update-notice" role="status" aria-live="polite">
             <div className="update-notice-copy">
@@ -3789,6 +4083,8 @@ function App() {
                 ? t.notes
                 : view === "projects"
                   ? t.projects
+                  : view === "calendar"
+                    ? t.calendar
                   : view === "graph"
                     ? t.graph
                     : view === "statistics"
@@ -3831,9 +4127,11 @@ function App() {
               <span className={`save-dot ${saveState}`} />
               {saveState === "saving"
                 ? t.saving
-                : saveState === "error"
-                  ? t.saveError
-                  : t.saved}
+                : saveState === "pending"
+                  ? (locale === "fr" ? "En attente" : "Pending")
+                  : saveState === "error"
+                    ? t.saveError
+                    : t.saved}
             </button>
             {view === "notes" && (
               <button
@@ -3848,510 +4146,67 @@ function App() {
         </header>
         <main className="page-content">
           {view === "notes" && selectedNote && (
-            <div className="note-workspace page-enter">
-              <div className="document-column">
-                <div className="document-toolbar">
-                  <div className="document-path">
-                    <span>{selectedNote.filePath ?? selectedNote.folder}</span>
-                    <ChevronRight size={13} />
-                    <span>
-                      {t.updated} {selectedNote.updated}
-                    </span>
-                  </div>
-                  <select
-                    className="folder-select"
-                    value={selectedNote.folder}
-                    aria-label={t.moveToFolder}
-                    onChange={(event) =>
-                      updateNote({ folder: event.target.value })
-                    }
-                  >
-                    {Array.from(new Set(["Unfiled", ...folders])).map(
-                      (folder) => (
-                        <option value={folder} key={folder}>
-                          {folder === "Unfiled" ? t.unfiled : folder}
-                        </option>
-                      ),
-                    )}
-                  </select>
-                  <div className="document-actions">
-                    <button
-                      className="convert-project-button"
-                      onClick={createProjectFromNote}
-                    >
-                      <FolderKanban size={14} />
-                      {t.toProject}
-                    </button>
-                    <label className="export-format-control">
-                      <Download size={14} aria-hidden="true" />
-                      <select
-                        aria-label={t.exportNote}
-                        value=""
-                        onChange={(event) => {
-                          const format = event.target.value as "markdown" | "html" | "pdf";
-                          if (format) downloadNote(format);
-                        }}
-                      >
-                        <option value="">{t.exportNote}</option>
-                        <option value="markdown">{t.exportMarkdown}</option>
-                        <option value="html">{t.exportHtml}</option>
-                        <option value="pdf">{t.exportPdf}</option>
-                      </select>
-                    </label>
-                    <button
-                      className="icon-button delete-note"
-                      title={t.remove}
-                      aria-label={t.remove}
-                      onClick={() => void removeNote(selectedNote.id)}
-                    >
-                      <Trash2 size={16} />
-                    </button>
-                  </div>
-                </div>
-                <article className="document">
-                  <input
-                    className="title-input"
-                    value={selectedNote.title}
-                    onChange={(event) =>
-                      updateNote({ title: event.target.value })
-                    }
-                    placeholder={t.titlePlaceholder}
-                    aria-label={t.titlePlaceholder}
-                  />
-                  <div className="document-meta">
-                    {!isRootFolder(selectedNote.folder) && (
-                      <>
-                        <span className="document-tag">
-                          <Tag size={13} />
-                          {selectedNote.folder}
-                        </span>
-                        <span className="meta-separator">·</span>
-                      </>
-                    )}
-                    <span>{t.updated} {selectedNote.updated}</span>
-                    {!noteUsesFolderColor(selectedNote) && <div className="note-color-picker" role="group" aria-label={t.noteColor}>
-                      {noteColorOptions.map((option) => {
-                        const label = locale === "fr" ? option.french : option.english;
-                        return (
-                          <button
-                            type="button"
-                            className="note-color-option"
-                            key={option.value}
-                            title={`${t.noteColor}: ${label}`}
-                            aria-label={`${t.noteColor}: ${label}`}
-                            aria-pressed={selectedNote.color === option.value}
-                            onClick={() => updateNote({ color: option.value })}
-                          >
-                            <span style={{ backgroundColor: option.hex }} />
-                          </button>
-                        );
-                      })}
-                    </div>}
-                  </div>
-                  <div className={`markdown-workbench${markdownPaneView === "graph" ? " markdown-workbench-graph" : ""}`}>
-                    <section className="markdown-source-pane">
-                      <div className="markdown-source-toolbar">
-                        <label className="markdown-pane-label" htmlFor={`markdown-${selectedNote.id}`}>
-                          {t.markdown}
-                        </label>
-                        <button
-                          type="button"
-                          className="note-investment-trigger"
-                          aria-expanded={noteFinanceFormOpen}
-                          onClick={() => {
-                            const linkedProject = workspace.projects.find((project) => projectNoteIds(project).includes(selectedNote.id));
-                            const titleProject = workspace.projects.find((project) => project.name.toLocaleLowerCase() === selectedNote.title.toLocaleLowerCase());
-                            setNoteFinanceDraft((current) => ({
-                              ...current,
-                              projectId: linkedProject?.id ?? titleProject?.id ?? "__create_from_note__",
-                              startMonth: monthKeyOffset(0),
-                            }));
-                            setNoteFinanceFormOpen((open) => !open);
-                          }}
-                        >
-                          <WalletCards size={13} />
-                          {t.financeCommandButton}
-                        </button>
-                      </div>
-                      {noteFinanceFormOpen && (
-                        <form className="note-investment-form" onSubmit={addNoteFinanceCommand}>
-                          <label>
-                            <span>{t.financeCommandType}</span>
-                            <select value={noteFinanceDraft.kind} onChange={(event) => setNoteFinanceDraft((current) => ({ ...current, kind: event.target.value as NoteFinanceKind }))}>
-                              <option value="revenue">{t.financeRevenue}</option>
-                              <option value="expense">{t.financeExpense}</option>
-                              <option value="investment">{t.financeInvestment}</option>
-                              <option value="debt">{t.financeLiability}</option>
-                            </select>
-                          </label>
-                          <label>
-                            <span>{t.investmentProject}</span>
-                            <select value={noteFinanceDraft.projectId} onChange={(event) => setNoteFinanceDraft((current) => ({ ...current, projectId: event.target.value }))} required>
-                              {!workspace.projects.some((project) => project.name.toLocaleLowerCase() === selectedNote.title.toLocaleLowerCase()) && (
-                                <option value="__create_from_note__">{t.investmentCreateProject}: {selectedNote.title || t.untitled}</option>
-                              )}
-                              {workspace.projects.map((project) => <option key={project.id} value={project.id}>{project.name}</option>)}
-                            </select>
-                          </label>
-                          <label>
-                            <span>{t.financeCommandLabel}</span>
-                            <input value={noteFinanceDraft.label} onChange={(event) => setNoteFinanceDraft((current) => ({ ...current, label: event.target.value }))} required />
-                          </label>
-                          <label>
-                            <span>{noteFinanceDraft.kind === "investment" ? t.investmentAmount : noteFinanceDraft.kind === "debt" ? t.budgetDebtBalance : t.amount}</span>
-                            <input type="number" min="0.01" step="0.01" value={noteFinanceDraft.amount} onChange={(event) => setNoteFinanceDraft((current) => ({ ...current, amount: event.target.value }))} required />
-                          </label>
-                          {noteFinanceDraft.kind !== "debt" && <label>
-                            <span>{t.budgetTaxBasis}</span>
-                            <select value={noteFinanceDraft.amountBasis} onChange={(event) => setNoteFinanceDraft((current) => ({ ...current, amountBasis: event.target.value as BudgetTaxMode }))}>
-                              <option value="ht">{t.budgetHt}</option>
-                              <option value="ttc">{t.budgetTtc} ({vatRate}%)</option>
-                            </select>
-                          </label>}
-                          {(noteFinanceDraft.kind === "expense" || noteFinanceDraft.kind === "revenue") && <label>
-                            <span>{t.frequency}</span>
-                            <select value={noteFinanceDraft.frequency} onChange={(event) => setNoteFinanceDraft((current) => ({ ...current, frequency: event.target.value as NonNullable<Entry["frequency"]> }))}>
-                              <option value="one-time">{t.oneTime}</option>
-                              <option value="monthly">{t.monthly}</option>
-                              <option value="annual">{t.annual}</option>
-                            </select>
-                          </label>}
-                          {noteFinanceDraft.kind === "investment" && <>
-                            <label><span>{t.usefulLife}</span><input type="number" min="1" step="1" value={noteFinanceDraft.usefulLifeMonths} onChange={(event) => setNoteFinanceDraft((current) => ({ ...current, usefulLifeMonths: event.target.value }))} required /></label>
-                            <label><span>{t.investmentStart}</span><input type="month" value={noteFinanceDraft.startMonth} onChange={(event) => setNoteFinanceDraft((current) => ({ ...current, startMonth: event.target.value }))} required /></label>
-                          </>}
-                          {noteFinanceDraft.kind === "debt" && <>
-                            <label><span>{t.budgetDebtPayment}</span><input type="number" min="0" step="0.01" value={noteFinanceDraft.monthlyPayment} onChange={(event) => setNoteFinanceDraft((current) => ({ ...current, monthlyPayment: event.target.value }))} /></label>
-                            <label><span>{t.budgetDebtRate}</span><input type="number" min="0" step="0.01" value={noteFinanceDraft.annualRate} onChange={(event) => setNoteFinanceDraft((current) => ({ ...current, annualRate: event.target.value }))} /></label>
-                          </>}
-                          <div className="note-investment-form-actions">
-                            <button className="secondary-button" type="button" onClick={() => setNoteFinanceFormOpen(false)}>{t.cancel}</button>
-                            <button className="primary-button" type="submit"><Plus size={14} />{t.financeCommandSubmit}</button>
-                          </div>
-                        </form>
-                      )}
-                      <div
-                        className={`markdown-input-wrap${attachmentDropActive ? " markdown-input-wrap-drop-active" : ""}`}
-                        onDragEnter={handleNoteDragOver}
-                        onDragOver={handleNoteDragOver}
-                        onDragLeave={(event) => {
-                          if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setAttachmentDropActive(false);
-                        }}
-                        onDrop={handleAttachmentDrop}
-                      >
-                        <textarea
-                          ref={markdownInput}
-                          id={`markdown-${selectedNote.id}`}
-                          className="markdown-input"
-                          value={selectedNote.content}
-                          onChange={(event) => {
-                            updateNote({ content: event.target.value });
-                            updateCompletion(event.target.value, event.target.selectionStart);
-                          }}
-                          onClick={(event) => updateCompletion(event.currentTarget.value, event.currentTarget.selectionStart)}
-                          onKeyUp={(event) => {
-                            if (!["ArrowUp", "ArrowDown", "Enter", "Escape"].includes(event.key)) {
-                              updateCompletion(event.currentTarget.value, event.currentTarget.selectionStart);
-                            }
-                          }}
-                          onKeyDown={(event) => {
-                            if (!completion || !completionItems.length) return;
-                            if (event.key === "ArrowDown" || event.key === "ArrowUp") {
-                              event.preventDefault();
-                              const direction = event.key === "ArrowDown" ? 1 : -1;
-                              setCompletion({
-                                ...completion,
-                                selectedIndex: (completion.selectedIndex + direction + completionItems.length) % completionItems.length,
-                              });
-                            } else if (event.key === "Enter") {
-                              event.preventDefault();
-                              insertCompletion(completionItems[completion.selectedIndex]);
-                            } else if (event.key === "Escape") {
-                              setCompletion(null);
-                            }
-                          }}
-                          onBlur={() => setCompletion(null)}
-                          aria-autocomplete="list"
-                          aria-expanded={Boolean(completion && completionItems.length)}
-                          aria-controls="markdown-completions"
-                          aria-activedescendant={completionItems[completion?.selectedIndex ?? -1] ? `completion-${completionItems[completion?.selectedIndex ?? 0].id}` : undefined}
-                          placeholder={t.contentPlaceholder}
-                          aria-label={t.contentPlaceholder}
-                          spellCheck
-                        />
-                        {attachmentDropActive && (
-                          <div className="markdown-drop-overlay" aria-hidden="true">
-                            <Upload size={19} />
-                            <span>{locale === "fr" ? "Déposez les images ou documents" : "Drop images or documents"}</span>
-                          </div>
-                        )}
-                        {completion && completionItems.length > 0 && (
-                          <div className={`markdown-completions${completion.kind === "finance" ? " markdown-completions-finance" : ""}`} id="markdown-completions" role="listbox" aria-label={completion.kind === "person" ? t.peopleSuggestions : completion.kind === "finance" ? t.financeCommands : t.noteSuggestions}>
-                            <span className="markdown-completions-heading">{completion.kind === "person" ? t.peopleSuggestions : completion.kind === "finance" ? t.financeCommands : t.noteSuggestions}</span>
-                            {completionItems.map((item, index) => (
-                              <button
-                                type="button"
-                                id={`completion-${item.id}`}
-                                className={`markdown-completion-option${completion.selectedIndex === index ? " is-active" : ""}`}
-                                key={item.id}
-                                role="option"
-                                aria-selected={completion.selectedIndex === index}
-                                onMouseDown={(event) => event.preventDefault()}
-                                onClick={() => insertCompletion(item)}
-                              >
-                                {completion.kind === "person" ? <Users size={14} /> : completion.kind === "finance" ? <WalletCards size={14} /> : item.kind === "folder" ? <Folder size={14} /> : <FileText size={14} />}
-                                <span>{item.label}</span>
-                                <small>{item.detail}</small>
-                              </button>
-                            ))}
-                          </div>
-                        )}
-                      </div>
-                      {attachmentMessage && <p className="attachment-status" role="status">{attachmentMessage}</p>}
-                    </section>
-                    <section ref={markdownOutputPane} className="markdown-output-pane" aria-live="polite">
-                      <div className="markdown-output-toolbar">
-                        <span className="markdown-pane-label">{markdownPaneView === "graph" ? t.graph : t.livePreview}</span>
-                        <div className="markdown-view-switch" role="group" aria-label={locale === "fr" ? "Affichage du panneau" : "Panel view"}>
-                          <button type="button" className={`markdown-view-option${markdownPaneView === "preview" ? " is-active" : ""}`} aria-pressed={markdownPaneView === "preview"} onClick={() => setMarkdownPaneView("preview")}>
-                            <Eye size={13} />{t.livePreview}
-                          </button>
-                          <button type="button" className={`markdown-view-option${markdownPaneView === "graph" ? " is-active" : ""}`} aria-pressed={markdownPaneView === "graph"} onClick={() => setMarkdownPaneView("graph")}>
-                            <Network size={13} />{t.graph}
-                          </button>
-                        </div>
-                      </div>
-                      {markdownPaneView === "preview" ? <div className="markdown-preview">
-                        <ReactMarkdown
-                          remarkPlugins={[remarkGfm]}
-                          rehypePlugins={[rehypeRaw, [rehypeSanitize, markdownSanitizeSchema]]}
-                          components={{
-                            a: ({ href, children }) =>
-                              href?.startsWith("https://crossvia.local/note/") ? (
-                                <a
-                                  href={href}
-                                  onClick={(event) => {
-                                    event.preventDefault();
-                                    openLinkedNote(
-                                      decodeURIComponent(
-                                        href.slice(
-                                          "https://crossvia.local/note/".length,
-                                        ),
-                                      ),
-                                    );
-                                  }}
-                                >
-                                  <FileText size={13} aria-hidden="true" />
-                                  {children}
-                                </a>
-                              ) : href?.startsWith("https://crossvia.local/team/") ? (
-                                <a
-                                  href={href}
-                                  onClick={(event) => {
-                                    event.preventDefault();
-                                    const projectId = decodeURIComponent(href.slice("https://crossvia.local/team/".length).split("/")[0]);
-                                    if (!workspace.projects.some((project) => project.id === projectId)) return;
-                                    setSelectedProjectId(projectId);
-                                    setView("projects");
-                                  }}
-                                >
-                                  <Folder size={13} aria-hidden="true" />
-                                  {children}
-                                </a>
-                              ) : href?.startsWith("https://crossvia.local/folder/") ? (
-                                <a
-                                  href={href}
-                                  onClick={(event) => {
-                                    event.preventDefault();
-                                    openLinkedFolder(decodeURIComponent(href.slice("https://crossvia.local/folder/".length)));
-                                  }}
-                                >
-                                  {children}
-                                </a>
-                              ) : (
-                                <a href={href} target="_blank" rel="noreferrer">
-                                  {children}
-                                </a>
-                              ),
-                            img: ({ src, alt, title }) => {
-                              if (!src) return null;
-                              const imageKey = `${selectedNote.id}:${src}`;
-                              const isSelected = selectedMarkdownImage === imageKey;
-                              const width = markdownImageWidth(title);
-                              return (
-                                <span className={`markdown-image-attachment${isSelected ? " is-selected" : ""}`}>
-                                  <button
-                                    type="button"
-                                    className="markdown-image-select"
-                                    aria-label={locale === "fr" ? `Modifier la taille de l’image ${alt || ""}` : `Change image size ${alt || ""}`}
-                                    aria-pressed={isSelected}
-                                    onClick={() => setSelectedMarkdownImage(isSelected ? "" : imageKey)}
-                                  >
-                                    <img src={src} alt={alt || ""} loading="lazy" style={width === 100 ? undefined : { width: `${width}%` }} />
-                                  </button>
-                                  {isSelected && (
-                                    <span className="markdown-image-size-controls" role="group" aria-label={locale === "fr" ? "Taille de l’image" : "Image size"}>
-                                      <span>{locale === "fr" ? "Taille" : "Size"}</span>
-                                      {[25, 50, 75, 100].map((imageWidth) => (
-                                        <button
-                                          type="button"
-                                          key={imageWidth}
-                                          aria-pressed={width === imageWidth}
-                                          onClick={() => resizeNoteImage(src, imageWidth)}
-                                        >
-                                          {imageWidth}%
-                                        </button>
-                                      ))}
-                                    </span>
-                                  )}
-                                </span>
-                              );
-                            },
-                          }}
-                        >
-                          {notePreviewMarkdown(selectedNote.id, selectedNote.content, workspace.notes, folderPaths, workspace.projects, locale, workspace.settings.currency)}
-                        </ReactMarkdown>
-                      </div> : <GraphCanvas
-                        compact
-                        nodes={graphNodes}
-                        selectedNoteId={selectedNote.id}
-                        labels={t}
-                        key={`${selectedSpaceId}-markdown-graph`}
-                        spaceId={selectedSpaceId}
-                        onSelectNote={setSelectedNoteId}
-                        onSelectTeamMember={(projectId) => {
-                          setSelectedProjectId(projectId);
-                          setView("projects");
-                        }}
-                        onMoveNode={(id, point) =>
-                          setWorkspace((current) => ({
-                            ...current,
-                            graphPositions: { ...current.graphPositions, [id]: point },
-                          }))
-                        }
-                        onResetPositions={() =>
-                          setWorkspace((current) => ({ ...current, graphPositions: {} }))
-                        }
-                        onCreateNote={() => void createNote()}
-                      />}
-                      {noteInvestmentNeedsProject && <p className="finance-command-hint" role="status">{t.financeProjectHint}</p>}
-                    </section>
-                  </div>
-                </article>
-                <div className="document-footer">
-                  <span>
-                    <Check size={14} />
-                    {t.saved}
-                  </span>
-                  <div className="document-footer-summary">
-                    <span>
-                      {
-                        selectedNote.content.trim().split(/\s+/).filter(Boolean)
-                          .length
-                      }{" "}
-                      {t.word}
-                    </span>
-                    {noteTaggedPeople.length > 0 && (
-                      <div className="document-tagged-people" aria-label={t.taggedPeople}>
-                        {noteTaggedPeople.map((person) => (
-                          <button
-                            type="button"
-                            className="document-tagged-person"
-                            key={person.id}
-                            title={`${person.name} · ${person.details.role} · ${person.project.name}`}
-                            aria-label={`${person.name}, ${person.details.role}, ${person.project.name}`}
-                            onClick={() => {
-                              setSelectedProjectId(person.project.id);
-                              setView("projects");
-                            }}
-                          >
-                            <Users size={12} />
-                            <span>
-                              <strong>{person.name}</strong>
-                              <small>{person.details.role} · {person.project.name}</small>
-                            </span>
-                          </button>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                </div>
-              </div>
-              <aside className="context-rail">
-                <div className="rail-heading">
-                  <h2>{t.connections}</h2>
-                  <span className="rail-count">{noteLinks.length}</span>
-                </div>
-                {noteLinks.length ? (
-                  <div className="connection-list">
-                    {noteLinks.map((note) => (
-                      <button
-                        key={note.id}
-                        className="connection-card"
-                        onClick={() => openLinkedNote(note.title)}
-                      >
-                        <span className={`connection-mark mark-${note.color}`} style={{ color: noteDisplayColor(note), backgroundColor: `${noteDisplayColor(note)}22` }}>
-                          <GitFork size={15} />
-                        </span>
-                        <span className="connection-copy">
-                          <strong>{note.title}</strong>
-                          <small>{note.folder}</small>
-                        </span>
-                        <ChevronRight size={15} />
-                      </button>
-                    ))}
-                  </div>
-                ) : (
-                  <p className="rail-empty">{t.noConnections}</p>
-                )}
-                {linkedProjects.length > 0 && (
-                  <>
-                    <div className="rail-heading related-project-heading">
-                      <h2>{t.linkedProjects}</h2>
-                      <span className="rail-count">{linkedProjects.length}</span>
-                    </div>
-                    <div className="connection-list">
-                      {linkedProjects.map((project) => (
-                        <button
-                          key={project.id}
-                          className="connection-card"
-                          onClick={() => {
-                            setSelectedProjectId(project.id);
-                            setView("projects");
-                          }}
-                        >
-                          <span className="connection-mark project-connection-mark">{project.icon ?? "📁"}</span>
-                          <span className="connection-copy">
-                            <strong>{project.name}</strong>
-                            <small>{t.openProject}</small>
-                          </span>
-                          <ChevronRight size={15} />
-                        </button>
-                      ))}
-                    </div>
-                  </>
-                )}
-                <button
-                  className="open-graph-link"
-                  onClick={() => {
-                    setMarkdownPaneView("graph");
-                    requestAnimationFrame(() => markdownOutputPane.current?.scrollIntoView({ behavior: "smooth", block: "start" }));
-                  }}
-                >
-                  <Network size={15} />
-                  {t.graph}
-                  <ArrowUpRight size={14} />
-                </button>
-                <div className="rail-tip">
-                  <CircleHelp size={15} />
-                  <span>{t.startHere}</span>
-                </div>
-              </aside>
-            </div>
+            <Suspense fallback={<div className="graph-loading" />}>
+              <NotesView
+                selectedNote={selectedNote}
+                workspace={workspace}
+                locale={locale}
+                t={t}
+                folders={folders}
+                updateNote={updateNote}
+                createProjectFromNote={createProjectFromNote}
+                downloadNote={downloadNote}
+                removeNote={removeNote}
+                isRootFolder={isRootFolder}
+                noteUsesFolderColor={noteUsesFolderColor}
+                noteColorOptions={noteColorOptions}
+                vatRate={vatRate}
+                noteFinanceFormOpen={noteFinanceFormOpen}
+                setNoteFinanceFormOpen={setNoteFinanceFormOpen}
+                noteFinanceDraft={noteFinanceDraft}
+                setNoteFinanceDraft={setNoteFinanceDraft}
+                addNoteFinanceCommand={addNoteFinanceCommand}
+                markdownInput={markdownInput}
+                attachmentDropActive={attachmentDropActive}
+                handleNoteDragOver={handleNoteDragOver}
+                handleAttachmentDrop={handleAttachmentDrop}
+                setAttachmentDropActive={setAttachmentDropActive}
+                updateCompletion={updateCompletion}
+                completion={completion}
+                setCompletion={setCompletion}
+                completionItems={completionItems}
+                insertCompletion={insertCompletion}
+                attachmentMessage={attachmentMessage}
+                markdownOutputPane={markdownOutputPane}
+                markdownPaneView={markdownPaneView}
+                setMarkdownPaneView={setMarkdownPaneView}
+                selectedMarkdownImage={selectedMarkdownImage}
+                setSelectedMarkdownImage={setSelectedMarkdownImage}
+                markdownImageWidth={markdownImageWidth}
+                resizeNoteImage={resizeNoteImage}
+                folderPaths={folderPaths}
+                notePreviewMarkdown={notePreviewMarkdown}
+                openLinkedNote={openLinkedNote}
+                openLinkedFolder={openLinkedFolder}
+                setSelectedProjectId={setSelectedProjectId}
+                setView={setView}
+                setSelectedNoteId={setSelectedNoteId}
+                setWorkspace={setWorkspace}
+                graphNodes={graphNodes}
+                selectedSpaceId={selectedSpaceId}
+                createNote={() => void createNote()}
+                noteInvestmentNeedsProject={noteInvestmentNeedsProject}
+                noteTaggedPeople={noteTaggedPeople}
+                noteLinks={noteLinks}
+                noteBacklinks={noteBacklinks}
+                linkedProjects={linkedProjects}
+                noteDisplayColor={noteDisplayColor}
+              />
+            </Suspense>
           )}
 
           {view === "graph" && (
-            <GraphCanvas
+            <Suspense fallback={<div className="graph-loading" />}><GraphCanvas
               nodes={graphNodes}
               selectedNoteId={selectedNote?.id}
               labels={t}
@@ -4375,999 +4230,209 @@ function App() {
                 setWorkspace((current) => ({ ...current, graphPositions: {} }))
               }
               onCreateNote={() => void createNote()}
-            />
+            /></Suspense>
+          )}
+
+          {view === "calendar" && (
+            <Suspense fallback={<div className="graph-loading" />}>
+              <CalendarView
+                locale={locale}
+                t={t}
+                calendarMonth={calendarMonth}
+                calendarDate={calendarDate}
+                calendarCells={calendarCells}
+                calendarWeekdays={calendarWeekdays}
+                calendarNotesByDate={calendarNotesByDate}
+                calendarEventsByDate={calendarEventsByDate}
+                selectedCalendarLabel={selectedCalendarLabel}
+                selectedCalendarEvents={selectedCalendarEvents}
+                selectedCalendarNotes={selectedCalendarNotes}
+                calendarEventFormOpen={calendarEventFormOpen}
+                editingCalendarEventId={editingCalendarEventId}
+                calendarEventError={calendarEventError}
+                calendarEventDraft={calendarEventDraft}
+                calendarTimeZones={calendarTimeZones}
+                hasDatedNotes={workspace.notes.some((note) => note.date)}
+                setCalendarDate={setCalendarDate}
+                setCalendarMonth={setCalendarMonth}
+                setCalendarEventFormOpen={setCalendarEventFormOpen}
+                setCalendarEventError={setCalendarEventError}
+                setCalendarEventDraft={setCalendarEventDraft}
+                setSelectedNoteId={setSelectedNoteId}
+                setView={setView}
+                moveCalendarMonth={moveCalendarMonth}
+                openCalendarEventForm={openCalendarEventForm}
+                moveCalendarEvent={moveCalendarEvent}
+                saveCalendarEvent={saveCalendarEvent}
+                deleteCalendarEvent={deleteCalendarEvent}
+                createCalendarNote={() => void createNote("Unfiled", undefined, calendarDate)}
+                selectToday={() => {
+                  const today = new Date();
+                  setCalendarMonth(new Date(today.getFullYear(), today.getMonth(), 1));
+                  setCalendarDate(localIsoDate(today));
+                }}
+                calendarRecurrenceLabel={calendarRecurrenceLabel}
+                noteColorHex={noteColorHex}
+              />
+            </Suspense>
           )}
 
           {view === "statistics" && (
-            <section className="statistics-page page-enter">
-              <div className="page-heading-row">
-                <div>
-                  <p className="eyebrow">{t.statisticsEyebrow}</p>
-                  <h1>{t.statistics}</h1>
-                  <p className="page-subtitle">{workspace.workspaceName}</p>
-                </div>
-              </div>
-              <div className="statistics-summary">
-                <div className="statistics-metric"><span>{t.notes}</span><strong>{workspace.notes.length}</strong></div>
-                <div className="statistics-metric"><span>{t.statisticsNoteLinks}</span><strong>{statisticsLinks.size}</strong></div>
-                <div className="statistics-metric"><span>{t.statisticsFolders}</span><strong>{folderPaths.length}</strong></div>
-                <div className="statistics-metric statistics-linked-metric">
-                  <span>{t.statisticsLinkedNotes}</span>
-                  <strong>{connectedNoteCount}</strong>
-                  <div className="statistics-coverage" role="meter" aria-label={t.statisticsLinkedNotes} aria-valuemin={0} aria-valuemax={Math.max(1, workspace.notes.length)} aria-valuenow={connectedNoteCount}>
-                    <span style={{ width: `${workspace.notes.length ? connectedNoteCount / workspace.notes.length * 100 : 0}%` }} />
-                  </div>
-                </div>
-              </div>
-              <div className="statistics-grid">
-                <section className="statistics-section">
-                  <div className="statistics-section-heading">
-                    <h2>{t.statisticsTopConnected}</h2>
-                    <span>{mostConnectedNotes.length}</span>
-                  </div>
-                  {mostConnectedNotes.length ? mostConnectedNotes.map((entry) => (
-                    <button
-                      type="button"
-                      className="statistics-note-row"
-                      key={entry.note.id}
-                      onClick={() => { setSelectedNoteId(entry.note.id); setView("notes"); }}
-                    >
-                      <span className="statistics-note-title">{entry.note.title}</span>
-                      <span className="statistics-note-count">{entry.connections} {entry.connections === 1 ? t.statisticsLinkSingular : t.statisticsLinks}</span>
-                      <span className="statistics-note-bar" aria-hidden="true"><span style={{ width: `${entry.connections / maxNoteConnections * 100}%` }} /></span>
-                    </button>
-                  )) : (
-                    <div className="statistics-empty-state">
-                      <p>{t.statisticsNoConnected}</p>
-                      <button type="button" className="statistics-empty-action" onClick={() => setView("graph")}>
-                        <Network size={14} />{t.statisticsOpenGraph}<ArrowUpRight size={13} />
-                      </button>
-                    </div>
-                  )}
-                </section>
-                <section className="statistics-section">
-                  <div className="statistics-section-heading">
-                    <h2>{t.statisticsFolderBreakdown}</h2>
-                    <span>{folderPaths.length}</span>
-                  </div>
-                  {rootNoteCount > 0 && (
-                    <div className="statistics-folder-row">
-                      <span className="statistics-folder-name"><Folder size={14} style={{ color: folderColor("Unfiled") }} />{t.unfiled}</span>
-                      <span className="statistics-folder-count">{rootNoteCount} {rootNoteCount === 1 ? t.statisticsNoteSingular : t.notes}</span>
-                      <div className="statistics-bar"><span style={{ width: `${Math.max(5, rootNoteCount / Math.max(rootNoteCount, ...folderStatistics.map((folder) => folder.noteCount), 1) * 100)}%`, backgroundColor: folderColor("Unfiled") }} /></div>
-                    </div>
-                  )}
-                  {folderStatistics.length ? folderStatistics.map((folder) => (
-                    <div className="statistics-folder-row" key={folder.folderPath}>
-                      <span className="statistics-folder-name" style={{ paddingLeft: `${Math.min(folder.depth - 1, 4) * 12}px` }}>
-                        <Folder size={14} style={{ color: folderColor(folder.folderPath) }} />{folder.folderPath}
-                      </span>
-                      <span className="statistics-folder-count">{folder.noteCount} {folder.noteCount === 1 ? t.statisticsNoteSingular : t.notes}</span>
-                      <div className="statistics-bar"><span style={{ width: `${folder.noteCount ? Math.max(5, folder.noteCount / Math.max(rootNoteCount, ...folderStatistics.map((item) => item.noteCount), 1) * 100) : 0}%`, backgroundColor: folderColor(folder.folderPath) }} /></div>
-                    </div>
-                  )) : rootNoteCount === 0 && <p className="statistics-empty">{t.statisticsNoFolders}</p>}
-                </section>
-              </div>
-            </section>
+            <Suspense fallback={<div className="graph-loading" />}>
+              <StatisticsView
+                workspace={workspace}
+                folderPaths={folderPaths}
+                statisticsLinks={statisticsLinks}
+                mostConnectedNotes={mostConnectedNotes}
+                folderStatistics={folderStatistics}
+                rootNoteCount={rootNoteCount}
+                connectedNoteCount={connectedNoteCount}
+                maxNoteConnections={maxNoteConnections}
+                t={t}
+                folderColor={folderColor}
+                onOpenNote={(noteId) => { setSelectedNoteId(noteId); setView("notes") }}
+                onOpenGraph={() => setView("graph")}
+              />
+            </Suspense>
           )}
-
           {view === "budget" && (
-            <section className="budget-page page-enter">
-              <div className="page-heading-row">
-                <div>
-                  <p className="eyebrow">{t.budgetEyebrow}</p>
-                  <h1>{t.budget}</h1>
-                  <p className="page-subtitle">{t.budgetSubtitle}</p>
-                </div>
-                <div className="budget-filters">
-                  <SlidersHorizontal size={15} aria-hidden="true" />
-                  <label>
-                    <span>{t.investmentProject}</span>
-                    <select value={budgetProjectFilter} onChange={(event) => setBudgetProjectFilter(event.target.value)}>
-                      <option value="all">{t.budgetFilterProject}</option>
-                      {workspace.projects.map((project) => <option key={project.id} value={project.id}>{project.name}</option>)}
-                    </select>
-                  </label>
-                  <label>
-                    <span>{t.budgetFilterCategory}</span>
-                    <select value={budgetCategoryFilter} onChange={(event) => setBudgetCategoryFilter(event.target.value)}>
-                      <option value="all">{t.budgetFilterType}</option>
-                      {Object.entries(budgetCategoryLabel).map(([category, label]) => <option key={category} value={category}>{label}</option>)}
-                    </select>
-                  </label>
-                  <label>
-                    <span>{t.budgetTaxMode}</span>
-                    <select value={budgetTaxMode} onChange={(event) => setBudgetTaxMode(event.target.value as BudgetTaxMode)}>
-                      <option value="ht">{t.budgetHt}</option>
-                      <option value="ttc">{t.budgetTtc} ({vatRate}%)</option>
-                    </select>
-                  </label>
-                  <label>
-                    <span>{t.budgetFilterFolder}</span>
-                    <select value={budgetFolderFilter} onChange={(event) => {
-                      setBudgetFolderFilter(event.target.value);
-                      setBudgetNoteFilter("all");
-                    }}>
-                      <option value="all">{t.budgetAllFolders}</option>
-                      <option value="__unfiled__">{t.unfiled}</option>
-                      {folderPaths.map((folder) => <option key={folder} value={folder}>{folder}</option>)}
-                    </select>
-                  </label>
-                  <label>
-                    <span>{t.budgetFilterNote}</span>
-                    <select value={budgetNoteFilter} onChange={(event) => setBudgetNoteFilter(event.target.value)}>
-                      <option value="all">{t.budgetAllNotes}</option>
-                      {budgetNotesInFolder.map((note) => <option key={note.id} value={note.id}>{note.title} · {note.folder}</option>)}
-                    </select>
-                  </label>
-                  <label>
-                    <span>{t.budgetHorizon}</span>
-                    <span className="budget-period-controls">
-                      <input
-                        type="number"
-                        min="1"
-                        max={budgetHorizonUnit === "month" ? 120 : 10}
-                        step="1"
-                        value={budgetHorizon}
-                        aria-label={t.budgetHorizon}
-                        onChange={(event) => {
-                          const maximum = budgetHorizonUnit === "month" ? 120 : 10;
-                          const amount = Number(event.target.value);
-                          if (Number.isFinite(amount)) setBudgetHorizon(Math.min(maximum, Math.max(1, Math.floor(amount))));
-                        }}
-                      />
-                      <select value={budgetHorizonUnit} aria-label={t.budgetUnit} onChange={(event) => {
-                        const unit = event.target.value as BudgetHorizonUnit;
-                        const maximum = unit === "month" ? 120 : 10;
-                        setBudgetHorizonUnit(unit);
-                        setBudgetHorizon((current) => Math.min(current, maximum));
-                      }}>
-                        <option value="month">{t.budgetMonthsUnit}</option>
-                        <option value="year">{t.budgetYears}</option>
-                      </select>
-                      <select value={budgetGranularity} aria-label={t.budgetGranularity} onChange={(event) => setBudgetGranularity(event.target.value as BudgetGranularity)}>
-                        <option value="day">{t.budgetDailyOption}</option>
-                        <option value="month">{t.monthly}</option>
-                      </select>
-                    </span>
-                  </label>
-                  <button type="button" className="icon-button" title={t.resetFilters} aria-label={t.resetFilters} onClick={() => { setBudgetProjectFilter("all"); setBudgetCategoryFilter("all"); setBudgetFolderFilter("all"); setBudgetNoteFilter("all"); setBudgetTaxMode("ht"); setBudgetHorizon(12); setBudgetHorizonUnit("month"); setBudgetGranularity("month"); }}><RotateCcw size={14} /></button>
-                </div>
-              </div>
-              <section className="budget-treasury" aria-label={t.budgetOpeningBalance}>
-                <label>
-                  <span>{t.budgetOpeningBalance}</span>
-                  <span className="budget-treasury-input">
-                    <span>{workspace.settings.currency}</span>
-                    <input
-                      type="number"
-                      step="0.01"
-                      value={workspace.settings.openingBalance ?? 0}
-                      aria-label={t.budgetOpeningBalance}
-                      onChange={(event) => {
-                        const amount = Number(event.target.value);
-                        setWorkspace((current) => ({
-                          ...current,
-                          settings: { ...current.settings, openingBalance: amount },
-                        }));
-                      }}
-                    />
-                  </span>
-                </label>
-                <div className={`budget-treasury-closing ${budgetClosingBalance < 0 ? "budget-negative" : "budget-positive"}`} aria-live="polite">
-                  <span>{t.budgetClosingBalance}</span>
-                  <strong>{formatMoney(budgetClosingBalance)}</strong>
-                </div>
-                <label>
-                  <span>{t.budgetTaxRate}</span>
-                  <span className="budget-treasury-input">
-                    <input
-                      type="number"
-                      min="0"
-                      max="100"
-                      step="0.1"
-                      value={vatRate}
-                      aria-label={t.budgetTaxRate}
-                      onChange={(event) => {
-                        const amount = Number(event.target.value);
-                        if (!Number.isFinite(amount)) return;
-                        setWorkspace((current) => ({
-                          ...current,
-                          settings: { ...current.settings, vatRate: Math.min(100, Math.max(0, amount)) },
-                        }));
-                      }}
-                    />
-                    <span>%</span>
-                  </span>
-                </label>
-                <p>{t.budgetTreasuryNote}</p>
-                <p>{t.budgetTaxNote}</p>
-              </section>
-              <div className="budget-summary statistics-summary">
-                <div className="statistics-metric"><span>{t.budgetRevenue}</span><strong>{formatMoney(budgetTotals.revenue)}</strong></div>
-                <div className="statistics-metric"><span>{t.budgetSpending}</span><strong>{formatMoney(budgetTotals.spending)}</strong></div>
-                <div className={`statistics-metric ${budgetTotals.revenue - budgetTotals.spending < 0 ? "budget-negative" : "budget-positive"}`}><span>{t.budgetNet}</span><strong>{formatMoney(budgetTotals.revenue - budgetTotals.spending)}</strong></div>
-                <div className="statistics-metric"><span>{t.budgetPayroll}</span><strong>{formatMoney(budgetPayrollTotal)}</strong></div>
-                <div className="statistics-metric"><span>{t.budgetAssets}</span><strong>{formatMoney(budgetRemainingValue)}</strong></div>
-                <div className="statistics-metric"><span>{t.budgetLiabilities}</span><strong>{formatMoney(budgetLiabilityTotal)}</strong></div>
-                <div className={`statistics-metric ${budgetRemainingValue - budgetLiabilityTotal < 0 ? "budget-negative" : "budget-positive"}`}><span>{t.budgetNetAssets}</span><strong>{formatMoney(budgetRemainingValue - budgetLiabilityTotal)}</strong></div>
-              </div>
-              <section className="budget-panel investment-manager">
-                <div className="budget-panel-heading">
-                  <div>
-                    <h2>{t.investments}</h2>
-                    <p>{t.investmentNote}</p>
-                  </div>
-                </div>
-                <form className="budget-investment-form" onSubmit={addInvestment}>
-                  <label>
-                    <span>{t.investmentLabel}</span>
-                    <input value={investmentDraft.label} onChange={(event) => setInvestmentDraft((current) => ({ ...current, label: event.target.value }))} placeholder={t.investmentLabel} required disabled={!workspace.projects.length} />
-                  </label>
-                  <label>
-                    <span>{t.investmentProject}</span>
-                    <select value={investmentDraft.projectId} onChange={(event) => setInvestmentDraft((current) => ({ ...current, projectId: event.target.value }))} required disabled={!workspace.projects.length}>
-                      <option value="">{t.investmentProject}</option>
-                      {workspace.projects.map((project) => <option key={project.id} value={project.id}>{project.name}</option>)}
-                    </select>
-                  </label>
-                  <label>
-                    <span>{t.investmentAmount}</span>
-                    <input type="number" min="0.01" step="0.01" value={investmentDraft.amount} onChange={(event) => setInvestmentDraft((current) => ({ ...current, amount: event.target.value }))} placeholder="0.00" required disabled={!workspace.projects.length} />
-                  </label>
-                  <label>
-                    <span>{t.usefulLife}</span>
-                    <input type="number" min="1" step="1" value={investmentDraft.usefulLifeMonths} onChange={(event) => setInvestmentDraft((current) => ({ ...current, usefulLifeMonths: event.target.value }))} required disabled={!workspace.projects.length} />
-                  </label>
-                  <label>
-                    <span>{t.investmentStart}</span>
-                    <input type="month" value={investmentDraft.startMonth} onChange={(event) => setInvestmentDraft((current) => ({ ...current, startMonth: event.target.value }))} required disabled={!workspace.projects.length} />
-                  </label>
-                  <button className="primary-button" type="submit" disabled={!workspace.projects.length}><Plus size={15} />{t.addInvestment}</button>
-                </form>
-                {investmentRows.length ? (
-                  <div className="investment-list">
-                    {investmentRows.map(({ project, investment, monthlyAmount, amortizedAmount, remainingValue }) => (
-                      <article className="investment-row" key={investment.id}>
-                        <div className="investment-row-heading">
-                          <div>
-                            <strong>{investment.label}</strong>
-                            <span>{project.icon ?? "📁"} {project.name}</span>
-                          </div>
-                          <button type="button" className="icon-button mini-icon" title={`${t.removeInvestment}: ${investment.label}`} aria-label={`${t.removeInvestment}: ${investment.label}`} onClick={() => removeInvestment(project.id, investment.id)}><Trash2 size={14} /></button>
-                        </div>
-                        <div className="investment-values">
-                          <div><span>{t.investmentAmount}</span><strong>{formatMoney(investment.amount)}</strong></div>
-                          <div><span>{t.monthlyAmortization}</span><strong>{formatMoney(monthlyAmount)}</strong></div>
-                          <div><span>{t.remainingValue}</span><strong>{formatMoney(remainingValue)}</strong></div>
-                        </div>
-                        <div className="investment-progress" role="img" aria-label={`${t.amortizedValue}: ${formatMoney(amortizedAmount)} / ${formatMoney(investment.amount)}`}>
-                          <span style={{ width: `${amortizedAmount / investment.amount * 100}%` }} />
-                        </div>
-                        <div className="investment-row-footer">
-                          <span>{t.amortizedValue}: {formatMoney(amortizedAmount)}</span>
-                          <span>{t.usefulLife}: {investment.usefulLifeMonths}</span>
-                          <span>{t.investmentStart}: {new Intl.DateTimeFormat(locale === "fr" ? "fr-FR" : "en-US", { month: "short", year: "numeric" }).format(new Date(Number(investment.startMonth.slice(0, 4)), Number(investment.startMonth.slice(5, 7)) - 1, 1))}</span>
-                        </div>
-                      </article>
-                    ))}
-                  </div>
-                ) : <p className="budget-empty">{workspace.projects.length ? t.noInvestments : t.budgetNoProjects}</p>}
-              </section>
-              <div className="budget-grid">
-                <section className="budget-panel budget-chart-panel">
-                  <div className="budget-panel-heading">
-                    <div>
-                      <h2>{budgetDaily ? t.budgetDaily : t.budgetMonthly}</h2>
-                      <p>{budgetDaily ? t.budgetDailyNote : t.budgetMonthlyNote}</p>
-                      <small className="budget-chart-range">{budgetDateRange}</small>
-                    </div>
-                    <div className="budget-legend">
-                      <span><i className="budget-legend-revenue" />{t.budgetRevenueSeries}</span>
-                      <span><i className="budget-legend-spending" />{t.budgetSpendingSeries}</span>
-                      <span><i className="budget-legend-amortization" />{t.budgetAmortization}</span>
-                      <span><i className="budget-legend-cumulative" />{t.budgetCumulativeNet}</span>
-                    </div>
-                  </div>
-                  <div className="budget-chart-scroll">
-                    <svg className="budget-chart" style={{ width: `${budgetChartWidth}px`, maxWidth: "none" }} viewBox={`0 0 ${budgetChartWidth} 230`} role="img" aria-labelledby="budget-chart-title budget-chart-description">
-                      <title id="budget-chart-title">{budgetDaily ? t.budgetDaily : t.budgetMonthly}</title>
-                      <desc id="budget-chart-description">{budgetDaily ? t.budgetDailyNote : t.budgetMonthlyNote}</desc>
-                      {budgetFlowTicks.map(({ y, value }, tickIndex) => (
-                        <g key={`flow-tick-${tickIndex}`}>
-                          <line x1={budgetChartLeft} x2={budgetChartRight} y1={y} y2={y} className="budget-gridline" />
-                          <text x={budgetChartLeft - 7} y={y + 3} className="budget-axis-label budget-axis-label-left">{formatAxisMoney(value)}</text>
-                        </g>
-                      ))}
-                      {budgetCumulativeTicks.map(({ y, value }, tickIndex) => (
-                        <text key={`cumulative-tick-${tickIndex}`} x={budgetChartRight + 7} y={y + 3} className="budget-axis-label budget-axis-label-right">{formatAxisMoney(value)}</text>
-                      ))}
-                      <line x1={budgetChartLeft} x2={budgetChartRight} y1={budgetCumulativeY(0)} y2={budgetCumulativeY(0)} className="budget-zero-line" />
-                      {budgetViewForecast.map((month, monthIndex) => {
-                        const x = budgetChartLeft + monthIndex * budgetChartStep + (budgetChartStep - budgetChartGroupWidth) / 2;
-                        const revenueHeight = month.revenue / budgetMaxMonthly * 135;
-                        const spendingHeight = month.spending / budgetMaxMonthly * 135;
-                        const amortizationHeight = month.amortization / budgetMaxMonthly * 135;
-                        return (
-                          <g
-                            key={`${budgetMonths[monthIndex]}-${monthIndex}`}
-                            role="group"
-                            tabIndex={0}
-                            aria-label={`${budgetMonths[monthIndex]} · ${t.budgetRevenueSeries}: ${formatMoney(month.revenue)} · ${t.budgetSpendingSeries}: ${formatMoney(month.spending)}`}
-                            onMouseEnter={() => setBudgetHoveredIndex(monthIndex)}
-                            onMouseLeave={() => setBudgetHoveredIndex(null)}
-                            onFocus={() => setBudgetHoveredIndex(monthIndex)}
-                            onBlur={() => setBudgetHoveredIndex(null)}
-                          >
-                            <rect x={x} y={167 - revenueHeight} width={budgetChartBarWidth} height={revenueHeight} rx="2" className="budget-bar-revenue">
-                              <title>{`${budgetMonths[monthIndex]} · ${t.budgetRevenueSeries}: ${formatMoney(month.revenue)}`}</title>
-                            </rect>
-                            <rect x={x + budgetChartBarWidth + 4} y={167 - spendingHeight} width={budgetChartBarWidth} height={spendingHeight} rx="2" className="budget-bar-spending">
-                              <title>{`${budgetMonths[monthIndex]} · ${t.budgetSpendingSeries}: ${formatMoney(month.spending)}`}</title>
-                            </rect>
-                            <rect x={x + (budgetChartBarWidth + 4) * 2} y={167 - amortizationHeight} width={budgetChartBarWidth} height={amortizationHeight} rx="2" className="budget-bar-amortization">
-                              <title>{`${budgetMonths[monthIndex]} · ${t.budgetAmortization}: ${formatMoney(month.amortization)}`}</title>
-                            </rect>
-                            {monthIndex % budgetChartLabelEvery === 0 && <text x={x + budgetChartGroupWidth / 2} y="196" className="budget-month-label">{budgetMonths[monthIndex]}</text>}
-                          </g>
-                        );
-                      })}
-                      <path d={budgetCumulativePath} className="budget-cumulative-line" />
-                      {budgetCumulativePoints.map((point) => (
-                        <circle
-                          key={point.monthIndex}
-                          cx={point.x}
-                          cy={budgetCumulativeY(point.value)}
-                          r="3"
-                          className="budget-cumulative-point"
-                          tabIndex={0}
-                          aria-label={`${budgetMonths[point.monthIndex]} · ${t.budgetCumulativeNet}: ${formatMoney(point.value)}`}
-                          onMouseEnter={() => setBudgetHoveredIndex(point.monthIndex)}
-                          onMouseLeave={() => setBudgetHoveredIndex(null)}
-                          onFocus={() => setBudgetHoveredIndex(point.monthIndex)}
-                          onBlur={() => setBudgetHoveredIndex(null)}
-                        >
-                          <title>{`${budgetMonths[point.monthIndex]} · ${t.budgetCumulativeNet}: ${formatMoney(point.value)}`}</title>
-                        </circle>
-                      ))}
-                    </svg>
-                  </div>
-                  <div className="budget-chart-readout" role="status" aria-live="polite">
-                    {budgetHoveredMonth && budgetHoveredIndex !== null ? (
-                      <>
-                        <strong>{budgetMonths[budgetHoveredIndex]}</strong>
-                        <span>{t.budgetRevenueSeries} {formatMoney(budgetHoveredMonth.revenue)}</span>
-                        <span>{t.budgetSpendingSeries} {formatMoney(budgetHoveredMonth.spending)}</span>
-                        <span>{t.budgetAmortization} {formatMoney(budgetHoveredMonth.amortization)}</span>
-                        <span>{t.budgetCumulativeNet} {formatMoney(budgetHoveredCumulative ?? openingBalance)}</span>
-                      </>
-                    ) : <span>{t.budgetChartHoverHint}</span>}
-                  </div>
-                  {budgetActiveProjects === 0 && <p className="budget-empty">{t.budgetNoBudget}</p>}
-                </section>
-                <section className="budget-panel budget-project-panel">
-                  <div className="budget-panel-heading">
-                    <div>
-                      <h2>{t.budgetByProject}</h2>
-                      <p>{formatMoney(budgetTotals.revenue)} {t.budgetRevenueSeries.toLocaleLowerCase(locale)} · {formatMoney(budgetTotals.spending)} {t.budgetSpendingSeries.toLocaleLowerCase(locale)}</p>
-                    </div>
-                  </div>
-                  {budgetProjects.length ? (
-                    <div className="budget-project-list">
-                      {budgetProjects.map(({ project, revenue, spending, net }) => (
-                        <div className="budget-project-row" key={project.id}>
-                          <div className="budget-project-meta">
-                            <span>{project.icon ?? "📁"} {project.name}</span>
-                            <strong className={net < 0 ? "budget-negative" : "budget-positive"}>{formatMoney(net)}</strong>
-                          </div>
-                          <div className="budget-project-track" aria-label={`${t.budgetRevenueSeries}: ${formatMoney(revenue)}, ${t.budgetSpendingSeries}: ${formatMoney(spending)}`}>
-                            <span className="budget-project-revenue" style={{ width: `${revenue / budgetMaxProject * 100}%` }} />
-                            <span className="budget-project-spending" style={{ width: `${spending / budgetMaxProject * 100}%` }} />
-                          </div>
-                          <div className="budget-project-values">
-                            <span>{t.budgetRevenueSeries} {formatMoney(revenue)}</span>
-                            <span>{t.budgetSpendingSeries} {formatMoney(spending)}</span>
-                          </div>
-                        </div>
-                      ))}
-                    </div>
-                  ) : <p className="budget-empty">{t.budgetNoProjects}</p>}
-                </section>
-              </div>
-              <section className="budget-panel budget-debt-panel">
-                <div className="budget-panel-heading">
-                  <div>
-                    <h2>{t.budgetLiabilities}</h2>
-                    <p>{t.budgetDebtBalance} · {t.budgetDebtPayment} · {t.budgetDebtRate}</p>
-                  </div>
-                </div>
-                <form className="budget-liability-form" onSubmit={addLiability}>
-                  <label><span>{t.budgetDebtName}</span><input value={liabilityDraft.label} onChange={(event) => setLiabilityDraft((current) => ({ ...current, label: event.target.value }))} required disabled={!workspace.projects.length} /></label>
-                  <label><span>{t.investmentProject}</span><select value={liabilityDraft.projectId} onChange={(event) => setLiabilityDraft((current) => ({ ...current, projectId: event.target.value }))} required disabled={!workspace.projects.length || Boolean(editingLiabilityId)}><option value="">{t.investmentProject}</option>{workspace.projects.map((project) => <option key={project.id} value={project.id}>{project.name}</option>)}</select></label>
-                  <label><span>{t.budgetDebtBalance}</span><input type="number" min="0.01" step="0.01" value={liabilityDraft.balance} onChange={(event) => setLiabilityDraft((current) => ({ ...current, balance: event.target.value }))} required disabled={!workspace.projects.length} /></label>
-                  <label><span>{t.budgetDebtPayment}</span><input type="number" min="0" step="0.01" value={liabilityDraft.monthlyPayment} onChange={(event) => setLiabilityDraft((current) => ({ ...current, monthlyPayment: event.target.value }))} disabled={!workspace.projects.length} /></label>
-                  <label><span>{t.budgetDebtRate}</span><input type="number" min="0" step="0.01" value={liabilityDraft.annualRate} onChange={(event) => setLiabilityDraft((current) => ({ ...current, annualRate: event.target.value }))} disabled={!workspace.projects.length} /></label>
-                  <label><span>{t.budgetLinkNote}</span><select value={liabilityDraft.linkedNoteId} onChange={(event) => setLiabilityDraft((current) => ({ ...current, linkedNoteId: event.target.value }))}><option value="">{t.noConnections}</option>{workspace.notes.map((note) => <option key={note.id} value={note.id}>{note.title}</option>)}</select></label>
-                  <div className="budget-liability-actions"><button className="primary-button" type="submit" disabled={!workspace.projects.length}>{editingLiabilityId ? <Pencil size={14} /> : <Plus size={15} />}{editingLiabilityId ? t.budgetEditDebt : t.budgetAddDebt}</button>{editingLiabilityId && <button className="secondary-button" type="button" onClick={() => { setEditingLiabilityId(""); setLiabilityDraft((current) => ({ ...current, label: "", balance: "", monthlyPayment: "", annualRate: "", linkedNoteId: "" })); }}>{t.cancel}</button>}</div>
-                </form>
-              </section>
-              <section className="budget-panel budget-register-panel">
-                <div className="budget-panel-heading">
-                  <div><h2>{t.budgetRegister}</h2><p>{budgetRows.length} · {workspace.notes.length} {t.notes.toLocaleLowerCase(locale)}</p></div>
-                </div>
-                {budgetRows.length ? (
-                  <div className="budget-register-scroll">
-                    <table className="budget-register">
-                      <thead><tr><th>{t.budgetRegister}</th><th>{t.budgetFilterType}</th><th>{t.investmentProject}</th><th>{t.amount}</th><th>{t.budgetLinkNote}</th><th aria-label={t.remove}></th></tr></thead>
-                      <tbody>{budgetRows.map((row) => {
-                        const sourceNote = row.noteId ? workspace.notes.find((note) => note.id === row.noteId) : undefined;
-                        return <tr key={`${row.category}:${row.id}`}>
-                          <td><strong>{row.label}</strong><small>{row.detail}</small></td>
-                          <td><span className={`budget-category budget-category-${row.category}`}>{budgetCategoryLabel[row.category]}</span></td>
-                          <td><button type="button" className="budget-project-link" onClick={() => { setSelectedProjectId(row.project.id); setView("projects"); }}>{row.project.name}</button></td>
-                          <td className={row.category === "expense" || row.category === "salary" || row.category === "liability" ? "budget-negative" : "budget-positive"}>{formatMoney(row.amount)}</td>
-                          <td>{sourceNote ? <button type="button" className="budget-source-link" title={t.budgetOpenSource} onClick={() => { setSelectedNoteId(sourceNote.id); setView("notes"); }}><FileText size={13} />{sourceNote.title}</button> : <span className="budget-unlinked">{t.noConnections}</span>}</td>
-                          <td>{row.category === "liability" && (() => {
-                            const liability = row.project.liabilities?.find((item) => item.id === row.id);
-                            return liability && !liability.sourceNoteId ? <div className="budget-register-actions">
-                              <button type="button" className="icon-button mini-icon" title={`${t.budgetEditDebt}: ${row.label}`} aria-label={`${t.budgetEditDebt}: ${row.label}`} onClick={() => beginLiabilityEdit(row.project.id, liability)}><Pencil size={13} /></button>
-                              <button type="button" className="icon-button mini-icon" title={`${t.remove}: ${row.label}`} aria-label={`${t.remove}: ${row.label}`} onClick={() => removeLiability(row.project.id, row.id)}><Trash2 size={14} /></button>
-                            </div> : null;
-                          })()}</td>
-                        </tr>;
-                      })}</tbody>
-                    </table>
-                  </div>
-                ) : <p className="budget-empty">{t.budgetNoRows}</p>}
-              </section>
-            </section>
+            <Suspense fallback={<div className="graph-loading" />}>
+              <BudgetView
+                workspace={workspace}
+                locale={locale}
+                t={t}
+                folderPaths={folderPaths}
+                budgetNotesInFolder={budgetNotesInFolder}
+                formatMoney={formatMoney}
+                formatAxisMoney={formatAxisMoney}
+                openingBalance={openingBalance}
+                vatRate={vatRate}
+                budgetProjectFilter={budgetProjectFilter}
+                setBudgetProjectFilter={setBudgetProjectFilter}
+                budgetCategoryFilter={budgetCategoryFilter}
+                setBudgetCategoryFilter={setBudgetCategoryFilter}
+                budgetCategoryLabel={budgetCategoryLabel}
+                budgetTaxMode={budgetTaxMode}
+                setBudgetTaxMode={setBudgetTaxMode}
+                budgetFolderFilter={budgetFolderFilter}
+                setBudgetFolderFilter={setBudgetFolderFilter}
+                budgetNoteFilter={budgetNoteFilter}
+                setBudgetNoteFilter={setBudgetNoteFilter}
+                budgetHorizon={budgetHorizon}
+                setBudgetHorizon={setBudgetHorizon}
+                budgetHorizonUnit={budgetHorizonUnit}
+                setBudgetHorizonUnit={setBudgetHorizonUnit}
+                budgetGranularity={budgetGranularity}
+                setBudgetGranularity={setBudgetGranularity}
+                setWorkspace={setWorkspace}
+                budgetClosingBalance={budgetClosingBalance}
+                budgetTotals={budgetTotals}
+                budgetPayrollTotal={budgetPayrollTotal}
+                budgetRemainingValue={budgetRemainingValue}
+                budgetLiabilityTotal={budgetLiabilityTotal}
+                investmentDraft={investmentDraft}
+                setInvestmentDraft={setInvestmentDraft}
+                addInvestment={addInvestment}
+                investmentRows={investmentRows}
+                removeInvestment={removeInvestment}
+                budgetDaily={budgetDaily}
+                budgetDateRange={budgetDateRange}
+                budgetChartWidth={budgetChartWidth}
+                budgetFlowTicks={budgetFlowTicks}
+                budgetCumulativeTicks={budgetCumulativeTicks}
+                budgetChartLeft={budgetChartLeft}
+                budgetChartRight={budgetChartRight}
+                budgetCumulativeY={budgetCumulativeY}
+                budgetViewForecast={budgetViewForecast}
+                budgetMonths={budgetMonths}
+                budgetChartStep={budgetChartStep}
+                budgetChartGroupWidth={budgetChartGroupWidth}
+                budgetChartBarWidth={budgetChartBarWidth}
+                budgetChartLabelEvery={budgetChartLabelEvery}
+                budgetMaxMonthly={budgetMaxMonthly}
+                budgetCumulativePath={budgetCumulativePath}
+                budgetCumulativePoints={budgetCumulativePoints}
+                budgetHoveredIndex={budgetHoveredIndex}
+                setBudgetHoveredIndex={setBudgetHoveredIndex}
+                budgetHoveredMonth={budgetHoveredMonth}
+                budgetHoveredCumulative={budgetHoveredCumulative}
+                budgetActiveProjects={budgetActiveProjects}
+                budgetProjects={budgetProjects}
+                budgetMaxProject={budgetMaxProject}
+                liabilityDraft={liabilityDraft}
+                setLiabilityDraft={setLiabilityDraft}
+                editingLiabilityId={editingLiabilityId}
+                setEditingLiabilityId={setEditingLiabilityId}
+                addLiability={addLiability}
+                beginLiabilityEdit={beginLiabilityEdit}
+                removeLiability={removeLiability}
+                budgetRows={budgetRows}
+                setSelectedProjectId={setSelectedProjectId}
+                setSelectedNoteId={setSelectedNoteId}
+                setView={setView}
+              />
+            </Suspense>
           )}
 
           {view === "projects" && (
-            <section className="projects-page page-enter">
-              <div className="page-heading-row project-heading">
-                <div>
-                  <p className="eyebrow">{t.projectEyebrow}</p>
-                  <h1>{t.projects}</h1>
-                  <p className="page-subtitle">{t.startHere}</p>
-                </div>
-                <button className="primary-button" onClick={createProject}>
-                  <Plus size={16} />
-                  {t.newProject}
-                </button>
-              </div>
-              <div className="project-layout">
-                <div className="project-list-panel">
-                  <div className="panel-caption">
-                    {t.overview}
-                    <span>{workspace.projects.length}</span>
-                  </div>
-                  <div className="project-switcher-control-wrap">
-                    <select
-                      className="project-switcher-control"
-                      value={selectedProject?.id ?? ""}
-                      aria-label={t.switchProject}
-                      onChange={(event) => setSelectedProjectId(event.target.value)}
-                      disabled={!workspace.projects.length}
-                    >
-                      {workspace.projects.map((project) => (
-                        <option key={project.id} value={project.id}>{project.name}</option>
-                      ))}
-                    </select>
-                    <ChevronDown size={15} aria-hidden="true" />
-                  </div>
-                  {workspace.projects.map((project, index) => {
-                    const revenue = projectTotal(project.entries, "revenue");
-                    const costs = projectTotal(project.entries, "expense") + projectMemberSalaryTotal(project);
-                    return (
-                      <button
-                        key={project.id}
-                        className={`project-list-item ${selectedProject?.id === project.id ? "project-selected" : ""}`}
-                        onClick={() => setSelectedProjectId(project.id)}
-                      >
-                        <span
-                          className={`project-symbol project-symbol-${index % 3}`}
-                        >
-                          <span>{project.icon ?? "📁"}</span>
-                        </span>
-                        <span className="project-list-copy">
-                          <strong>{project.name}</strong>
-                          <small>{projectStatus(project.status)}</small>
-                        </span>
-                        <span className="project-mini-net">
-                          {formatMoney(revenue - costs)}
-                        </span>
-                      </button>
-                    );
-                  })}
-                  {workspace.projects.length === 0 && (
-                    <div className="empty-project-list">
-                      <FolderKanban size={22} />
-                      <p>{t.emptyProject}</p>
-                    </div>
-                  )}
-                </div>
-                {selectedProject ? (
-                  <div className="project-detail">
-                    <div className="project-detail-header">
-                      <div className="emoji-picker-anchor">
-                        <button
-                          type="button"
-                          className="project-icon-button"
-                          title={t.projectIcon}
-                          aria-label={t.projectIcon}
-                          onClick={() => setOpenEmojiPickerFor((current) => current === selectedProject.id ? null : selectedProject.id)}
-                        >{selectedProject.icon ?? "📁"}</button>
-                        {openEmojiPickerFor === selectedProject.id && (
-                          <div className="emoji-picker" role="group" aria-label={t.chooseEmoji}>
-                            {emojiOptions.map((emoji) => (
-                              <button
-                                type="button"
-                                key={emoji}
-                                title={`${t.chooseEmoji}: ${emoji}`}
-                                aria-label={`${t.chooseEmoji}: ${emoji}`}
-                                onClick={() => {
-                                  setWorkspace((current) => ({
-                                    ...current,
-                                    projects: current.projects.map((project) => project.id === selectedProject.id ? { ...project, icon: emoji } : project),
-                                  }));
-                                  setOpenEmojiPickerFor(null);
-                                }}
-                              >{emoji}</button>
-                            ))}
-                            <button
-                              type="button"
-                              className="emoji-reset"
-                              onClick={() => {
-                                setWorkspace((current) => ({
-                                  ...current,
-                                  projects: current.projects.map((project) => project.id === selectedProject.id ? { ...project, icon: "📁" } : project),
-                                }));
-                                setOpenEmojiPickerFor(null);
-                              }}
-                            ><RotateCcw size={14} />{t.resetEmoji}</button>
-                          </div>
-                        )}
-                      </div>
-                      <div className="project-title-fields">
-                        <input
-                          className="project-name-input"
-                          value={selectedProject.name}
-                          onChange={(event) =>
-                            setWorkspace((current) => ({
-                              ...current,
-                              projects: current.projects.map((project) =>
-                                project.id === selectedProject.id
-                                  ? { ...project, name: event.target.value }
-                                  : project,
-                              ),
-                            }))
-                          }
-                          aria-label={t.projectPlaceholder}
-                        />
-                        <input
-                          className="project-description-input"
-                          value={selectedProject.description}
-                          onChange={(event) =>
-                            setWorkspace((current) => ({
-                              ...current,
-                              projects: current.projects.map((project) =>
-                                project.id === selectedProject.id
-                                  ? {
-                                      ...project,
-                                      description: event.target.value,
-                                    }
-                                  : project,
-                              ),
-                            }))
-                          }
-                          placeholder={t.descriptionPlaceholder}
-                          aria-label={t.descriptionPlaceholder}
-                        />
-                      </div>
-                      <select
-                        className="status-select"
-                        value={selectedProject.status === "Planification" ? "Planning" : selectedProject.status}
-                        aria-label={t.projectStatus}
-                        onChange={(event) => setWorkspace((current) => ({
-                          ...current,
-                          projects: current.projects.map((project) => project.id === selectedProject.id ? { ...project, status: event.target.value } : project),
-                        }))}
-                      >
-                        <option value="Planning">{t.planningStatus}</option>
-                        <option value="In progress">{t.progressStatus}</option>
-                        <option value="Completed">{t.completedStatus}</option>
-                        <option value="On hold">{t.onHoldStatus}</option>
-                      </select>
-                      <button type="button" className="icon-button delete-project-button" title={t.deleteProject} aria-label={t.deleteProject} onClick={deleteProject}>
-                        <Trash2 size={15} />
-                      </button>
-                    </div>
-                    <div className="tasks-section">
-                      <div className="section-title-row">
-                        <div>
-                          <p className="eyebrow">{t.tasksEyebrow}</p>
-                          <h2>{t.tasks}</h2>
-                        </div>
-                        <span className="team-count">
-                          {
-                            (selectedProject.tasks ?? []).filter(
-                              (task) => task.done,
-                            ).length
-                          }
-                          /{(selectedProject.tasks ?? []).length}
-                        </span>
-                      </div>
-                      <div className="project-linked-pages">
-                        <div className="project-linked-heading">
-                          <span>{t.linkedPages}</span>
-                          <span className="project-note-select-wrap">
-                            <select
-                              value=""
-                              aria-label={t.attachNote}
-                              onChange={(event) => attachNoteToProject(event.target.value)}
-                            >
-                              <option value="" disabled>{t.attachNote}</option>
-                              {workspace.notes.filter((note) => !projectNoteIds(selectedProject).includes(note.id)).map((note) => (
-                                <option value={note.id} key={note.id}>{note.title}</option>
-                              ))}
-                            </select>
-                            <ChevronDown size={13} aria-hidden="true" />
-                          </span>
-                        </div>
-                        {projectNoteIds(selectedProject).length ? (
-                          <div className="project-note-list">
-                            {projectNoteIds(selectedProject).map((noteId) => {
-                              const note = workspace.notes.find((item) => item.id === noteId);
-                              if (!note) return null;
-                              return (
-                                <div className="project-note-item" key={note.id}>
-                                                                      <button className="project-note-link" onClick={() => { setSelectedNoteId(note.id); setView("notes"); }}>
-                                    <FileText size={13} />
-                                    <span>{note.title}</span>
-                                    <ArrowUpRight size={12} />
-                                  </button>
-                                  <button type="button" className="icon-button mini-icon" title={`${t.unlinkNote}: ${note.title}`} aria-label={`${t.unlinkNote}: ${note.title}`} onClick={() => unlinkNoteFromProject(note.id)}><X size={13} /></button>
-                                </div>
-                              );
-                            })}
-                          </div>
-                        ) : <p className="project-no-pages">{t.noLinkedPages}</p>}
-                      </div>
-                      <div className="task-list">
-                        {(selectedProject.tasks ?? []).map((task) => (
-                          <div className={`task-row ${task.done ? "task-done" : ""}`} key={task.id}>
-                            <input type="checkbox" checked={task.done} aria-label={task.text} onChange={() => toggleTask(task.id)} />
-                            {editingTaskId === task.id ? (
-                              <>
-                                <input className="task-edit-input" value={taskEditDraft} aria-label={t.editTask} onChange={(event) => setTaskEditDraft(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter") saveTaskEdit(); }} />
-                                <div className="row-actions">
-                                  <button type="button" className="icon-button mini-icon" title={t.save} aria-label={t.save} onClick={saveTaskEdit}><Check size={13} /></button>
-                                  <button type="button" className="icon-button mini-icon" title={t.cancel} aria-label={t.cancel} onClick={() => setEditingTaskId("")}><X size={13} /></button>
-                                </div>
-                              </>
-                            ) : (
-                              <>
-                                <span>{task.text}</span>
-                                <div className="row-actions">
-                                  <button type="button" className="icon-button mini-icon" title={`${t.editTask}: ${task.text}`} aria-label={`${t.editTask}: ${task.text}`} onClick={() => { setEditingTaskId(task.id); setTaskEditDraft(task.text); }}><Pencil size={12} /></button>
-                                  <button type="button" className="icon-button mini-icon" title={`${t.removeTask}: ${task.text}`} aria-label={`${t.removeTask}: ${task.text}`} onClick={() => removeTask(task.id)}><Trash2 size={12} /></button>
-                                </div>
-                              </>
-                            )}
-                          </div>
-                        ))}
-                      </div>
-                      <form className="add-task-form" onSubmit={addTask}>
-                        <input
-                          value={taskDraft}
-                          onChange={(event) => setTaskDraft(event.target.value)}
-                          placeholder={t.taskPlaceholder}
-                          aria-label={t.addTask}
-                        />
-                        <button
-                          className="icon-button add-entry-button"
-                          type="submit"
-                          title={t.addTask}
-                          aria-label={t.addTask}
-                        >
-                          <Plus size={16} />
-                        </button>
-                      </form>
-                    </div>
-                    <div className="finance-section">
-                      <div className="section-title-row">
-                        <div>
-                          <p className="eyebrow">{t.projectionPeriod}</p>
-                          <h2>{t.finances}</h2>
-                        </div>
-                        <WalletCards size={19} />
-                      </div>
-                      {(() => {
-                        const revenue = projectTotal(
-                          selectedProject.entries,
-                          "revenue",
-                        );
-                        const costs = projectTotal(
-                          selectedProject.entries,
-                          "expense",
-                        ) + projectMemberSalaryTotal(selectedProject);
-                        const net = revenue - costs;
-                        return (
-                          <div className="finance-cards">
-                            <div className="finance-card revenue-card">
-                              <span>{t.projectedRevenue}</span>
-                              <strong>{formatMoney(revenue)}</strong>
-                              <small>
-                                <ArrowUpRight size={13} />
-                                {t.forecast}
-                              </small>
-                            </div>
-                            <div className="finance-card cost-card">
-                              <span>{t.costs}</span>
-                              <strong>{formatMoney(costs)}</strong>
-                              <small>
-                                <ArrowDownRight size={13} />
-                                {t.plannedCosts}
-                              </small>
-                            </div>
-                            <div
-                              className={`finance-card net-card ${net < 0 ? "negative-net" : ""}`}
-                            >
-                              <span>{t.net}</span>
-                              <strong>{formatMoney(net)}</strong>
-                              <small>
-                                <CalendarDays size={13} />
-                                {t.projectionPeriod}
-                              </small>
-                            </div>
-                          </div>
-                        );
-                      })()}
-                      <div className="ledger-list">
-                        <div className="ledger-head">
-                          <span>{t.finances}</span>
-                          <span>{t.amount}</span>
-                        </div>
-                                                  {selectedProject.members.map((member, index) => {
-                                                    const details = projectMemberDetails(selectedProject, index);
-                                                    if (!details.salaryAmount && !details.bonusAmount) return null;
-                                                    const annualSalary = details.salaryAmount * (details.salaryFrequency === "monthly" ? 12 : 1);
-                                                    return (
-                                                      <Fragment key={`team-payroll-${index}`}>
-                                                        {details.salaryAmount > 0 && <div className="ledger-row team-salary-row">
-                                                          <span className="ledger-icon expense" />
-                                                          <span className="ledger-label">{member} · {t.teamSalary}</span>
-                                                          <span className="ledger-frequency">{t.annual}</span>
-                                                          <span className="ledger-amount expense">−{formatMoney(annualSalary)}</span>
-                                                        </div>}
-                                                        {details.bonusAmount > 0 && <div className="ledger-row team-salary-row">
-                                                          <span className="ledger-icon expense" />
-                                                          <span className="ledger-label">{member} · {t.budgetBonus}</span>
-                                                          <span className="ledger-frequency">{formatBudgetMonth(details.bonusMonth)}</span>
-                                                          <span className="ledger-amount expense">−{formatMoney(details.bonusAmount)}</span>
-                                                        </div>}
-                                                      </Fragment>
-                                                    );
-                                                  })}
-                        {selectedProject.entries.map((entry) => editingEntryId === entry.id ? (
-                          <form className="ledger-edit-row" key={entry.id} onSubmit={saveEntryEdit}>
-                            <input value={entryEditDraft.label} aria-label={t.lineName} onChange={(event) => setEntryEditDraft((current) => ({ ...current, label: event.target.value }))} />
-                            <select value={entryEditDraft.kind} aria-label={t.expense} onChange={(event) => setEntryEditDraft((current) => ({ ...current, kind: event.target.value as Entry["kind"] }))}>
-                              <option value="expense">{t.expense}</option>
-                              <option value="revenue">{t.revenue}</option>
-                            </select>
-                            <select value={entryEditDraft.frequency} aria-label={t.frequency} onChange={(event) => setEntryEditDraft((current) => ({ ...current, frequency: event.target.value as NonNullable<Entry["frequency"]> }))}>
-                              <option value="one-time">{t.oneTime}</option>
-                              <option value="monthly">{t.monthly}</option>
-                              <option value="annual">{t.annual}</option>
-                            </select>
-                            <input type="number" min="0.01" step="0.01" value={entryEditDraft.amount} aria-label={t.amount} onChange={(event) => setEntryEditDraft((current) => ({ ...current, amount: event.target.value }))} />
-                            <div className="row-actions">
-                              <button type="submit" className="icon-button mini-icon" title={t.save} aria-label={t.save}><Check size={13} /></button>
-                              <button type="button" className="icon-button mini-icon" title={t.cancel} aria-label={t.cancel} onClick={() => setEditingEntryId("")}><X size={13} /></button>
-                            </div>
-                          </form>
-                        ) : (
-                          <div className="ledger-row" key={entry.id}>
-                            <span className={`ledger-icon ${entry.kind}`} />
-                            <span className="ledger-label">{entry.label}</span>
-                            <span className="ledger-frequency">
-                              {entry.frequency === "monthly" ? t.monthly : entry.frequency === "annual" ? t.annual : t.oneTime}
-                            </span>
-                            <span className={`ledger-amount ${entry.kind}`}>
-                              {entry.kind === "revenue" ? "+" : "−"}{formatMoney(entry.amount)}
-                            </span>
-                            <div className="row-actions">
-                              {entry.sourceNoteId ? (
-                                <button type="button" className="icon-button mini-icon" title={t.editInNote} aria-label={t.editInNote} onClick={() => { setSelectedNoteId(entry.sourceNoteId!); setView("notes"); }}><FileText size={12} /></button>
-                              ) : (
-                                <>
-                                  <button type="button" className="icon-button mini-icon" title={`${t.editEntry}: ${entry.label}`} aria-label={`${t.editEntry}: ${entry.label}`} onClick={() => beginEntryEdit(entry)}><Pencil size={12} /></button>
-                                  <button type="button" className="icon-button mini-icon" title={`${t.removeEntry}: ${entry.label}`} aria-label={`${t.removeEntry}: ${entry.label}`} onClick={() => removeEntry(entry.id)}><Trash2 size={12} /></button>
-                                </>
-                              )}
-                            </div>
-                          </div>
-                        ))}
-                        {!selectedProject.entries.length && projectMemberSalaryTotal(selectedProject) === 0 && (
-                          <p className="empty-ledger">{t.noEntries}</p>
-                        )}
-                        <form className="add-entry-form" onSubmit={addEntry}>
-                          <input
-                            value={entryDraft.label}
-                            onChange={(event) =>
-                              setEntryDraft((current) => ({
-                                ...current,
-                                label: event.target.value,
-                              }))
-                            }
-                            placeholder={t.linePlaceholder}
-                            aria-label={t.lineName}
-                          />
-                          <select
-                            value={entryDraft.kind}
-                            onChange={(event) =>
-                              setEntryDraft((current) => ({
-                                ...current,
-                                kind: event.target.value as Entry["kind"],
-                              }))
-                            }
-                            aria-label={t.expense}
-                          >
-                            <option value="expense">{t.expense}</option>
-                            <option value="revenue">{t.revenue}</option>
-                          </select>
-                          <select
-                            value={entryDraft.frequency}
-                            onChange={(event) =>
-                              setEntryDraft((current) => ({
-                                ...current,
-                                frequency: event.target.value as NonNullable<
-                                  Entry["frequency"]
-                                >,
-                              }))
-                            }
-                            aria-label={t.frequency}
-                          >
-                            <option value="one-time">{t.oneTime}</option>
-                            <option value="monthly">{t.monthly}</option>
-                            <option value="annual">{t.annual}</option>
-                          </select>
-                          <label className="amount-input">
-                            <span>{workspace.settings.currency}</span>
-                            <input
-                              type="number"
-                              min="0.01"
-                              step="0.01"
-                              value={entryDraft.amount}
-                              onChange={(event) =>
-                                setEntryDraft((current) => ({
-                                  ...current,
-                                  amount: event.target.value,
-                                }))
-                              }
-                              placeholder="0.00"
-                              aria-label={t.amount}
-                            />
-                          </label>
-                          <button
-                            className="icon-button add-entry-button"
-                            type="submit"
-                            title={t.addLine}
-                            aria-label={t.addLine}
-                          >
-                            <Plus size={17} />
-                          </button>
-                        </form>
-                      </div>
-                    </div>
-                    <div className="team-section">
-                      <div className="section-title-row">
-                        <div>
-                          <p className="eyebrow">{t.teamEyebrow}</p>
-                          <h2>{t.team}</h2>
-                        </div>
-                        <span className="team-count">
-                          <Users size={14} />
-                          {selectedProject.members.length}
-                        </span>
-                      </div>
-                      <div className="team-list">
-                        {selectedProject.members.map((member, index) => {
-                          const details = projectMemberDetails(selectedProject, index);
-                          const role = details.role === "Project lead" ? t.projectLead : details.role === "Contributor" ? t.contributor : details.role;
-                          return (
-                          <div className={`team-member-card ${editingMemberIndex === index ? "team-member-card-editing" : ""}`} key={`${member}-${index}`}>
-                            {editingMemberIndex === index ? (
-                              <form className="team-member-edit" onSubmit={saveMemberEdit}>
-                                <label>{t.memberName}<input autoFocus value={memberEditDraft.name} aria-label={t.memberName} onChange={(event) => setMemberEditDraft((current) => ({ ...current, name: event.target.value }))} /></label>
-                                <label>{t.memberRole}<input value={memberEditDraft.role} aria-label={t.memberRole} onChange={(event) => setMemberEditDraft((current) => ({ ...current, role: event.target.value }))} /></label>
-                                <div className="member-color-field">
-                                  <span>{t.memberColor}</span>
-                                  <div className="note-color-picker" role="group" aria-label={t.memberColor}>
-                                    {noteColorOptions.map((option) => {
-                                      const label = locale === "fr" ? option.french : option.english;
-                                      return (
-                                        <button
-                                          type="button"
-                                          className="note-color-option"
-                                          key={option.value}
-                                          title={`${t.memberColor}: ${label}`}
-                                          aria-label={`${t.memberColor}: ${label}`}
-                                          aria-pressed={memberEditDraft.color === option.value}
-                                          onClick={() => setMemberEditDraft((current) => ({ ...current, color: option.value }))}
-                                        >
-                                          <span style={{ backgroundColor: option.hex }} />
-                                        </button>
-                                      );
-                                    })}
-                                  </div>
-                                </div>
-                                <label>{t.salaryAmount}<span className="member-salary-fields"><span>{workspace.settings.currency}</span><input type="number" min="0" step="0.01" value={memberEditDraft.salaryAmount} aria-label={t.salaryAmount} onChange={(event) => setMemberEditDraft((current) => ({ ...current, salaryAmount: event.target.value }))} /><select value={memberEditDraft.salaryFrequency} aria-label={t.salaryFrequency} onChange={(event) => setMemberEditDraft((current) => ({ ...current, salaryFrequency: event.target.value as MemberEditDraft["salaryFrequency"] }))}><option value="monthly">{t.monthly}</option><option value="annual">{t.annual}</option></select></span></label>
-                                <label>{t.bonusAmount}<span className="member-salary-fields"><span>{workspace.settings.currency}</span><input type="number" min="0" step="0.01" value={memberEditDraft.bonusAmount} aria-label={t.bonusAmount} onChange={(event) => setMemberEditDraft((current) => ({ ...current, bonusAmount: event.target.value }))} /></span></label>
-                                <label>{t.bonusMonth}<input type="month" value={memberEditDraft.bonusMonth} aria-label={t.bonusMonth} required={Number(memberEditDraft.bonusAmount) > 0} onChange={(event) => setMemberEditDraft((current) => ({ ...current, bonusMonth: event.target.value }))} /></label>
-                                <details className="member-note-links">
-                                  <summary>{t.linkedPages} ({memberEditDraft.noteIds.length})</summary>
-                                  {workspace.notes.map((note) => (
-                                    <label key={note.id}><input type="checkbox" checked={memberEditDraft.noteIds.includes(note.id)} onChange={(event) => setMemberEditDraft((current) => ({ ...current, noteIds: event.target.checked ? [...current.noteIds, note.id] : current.noteIds.filter((id) => id !== note.id) }))} />{note.title}</label>
-                                  ))}
-                                </details>
-                                <div className="row-actions">
-                                  <button type="submit" className="icon-button mini-icon" title={t.save} aria-label={t.save}><Check size={13} /></button>
-                                  <button type="button" className="icon-button mini-icon" title={t.cancel} aria-label={t.cancel} onClick={() => setEditingMemberIndex(null)}><X size={13} /></button>
-                                </div>
-                              </form>
-                            ) : (
-                              <>
-                                <div className="team-member">
-                                  <span className="member-avatar" style={{ backgroundColor: `${noteColorHex(details.color)}22`, color: noteColorHex(details.color) }}>
-                                    {member.split(" ").map((part) => part[0]).join("").slice(0, 2)}
-                                  </span>
-                                  <strong>{member}</strong>
-                                  <span>{role}</span>
-                                  {(details.salaryAmount > 0 || details.bonusAmount > 0) && <small>{details.salaryAmount > 0 ? `${formatMoney(details.salaryAmount)} / ${details.salaryFrequency === "monthly" ? t.monthly : t.annual}` : ""}{details.bonusAmount > 0 ? `${details.salaryAmount > 0 ? " · " : ""}${t.budgetBonus} ${formatMoney(details.bonusAmount)} · ${formatBudgetMonth(details.bonusMonth)}` : ""}</small>}
-                                </div>
-                                <div className="row-actions">
-                                  <button type="button" className="icon-button mini-icon" title={`${t.editMember}: ${member}`} aria-label={`${t.editMember}: ${member}`} onClick={() => { setEditingMemberIndex(index); setMemberEditDraft({ name: member, role: details.role === "Project lead" ? t.projectLead : details.role === "Contributor" ? t.contributor : details.role, salaryAmount: details.salaryAmount ? String(details.salaryAmount) : "", salaryFrequency: details.salaryFrequency, bonusAmount: details.bonusAmount ? String(details.bonusAmount) : "", bonusMonth: details.bonusMonth, noteIds: details.noteIds, color: details.color }); }}><Pencil size={12} /></button>
-                                  <button type="button" className="icon-button mini-icon" title={`${t.removeMember}: ${member}`} aria-label={`${t.removeMember}: ${member}`} onClick={() => removeMember(index)}><Trash2 size={12} /></button>
-                                </div>
-                              </>
-                            )}
-                          </div>
-                          );
-                        })}
-                      </div>
-                      <form className="add-person-form" onSubmit={addPerson}>
-                        <div className="add-person-icon">
-                          <Plus size={15} />
-                        </div>
-                        <input
-                          value={personDraft}
-                          onChange={(event) =>
-                            setPersonDraft(event.target.value)
-                          }
-                          placeholder={t.memberPlaceholder}
-                          aria-label={t.addPerson}
-                        />
-                        <button type="submit" disabled={!personDraft.trim()}>
-                          {t.addPerson}
-                        </button>
-                      </form>
-                    </div>
-                  </div>
-                ) : (
-                  <div className="project-empty-state">
-                    <FolderKanban size={28} />
-                    <p>{t.emptyProject}</p>
-                    <button className="primary-button" onClick={createProject}>
-                      <Plus size={16} />
-                      {t.newProject}
-                    </button>
-                  </div>
-                )}
-              </div>
-            </section>
+            <Suspense fallback={<div className="graph-loading" />}>
+              <ProjectsView
+                workspace={workspace}
+                locale={locale}
+                t={t}
+                selectedProject={selectedProject}
+                setWorkspace={setWorkspace}
+                setSelectedProjectId={setSelectedProjectId}
+                setSelectedNoteId={setSelectedNoteId}
+                setView={setView}
+                createProject={createProject}
+                deleteProject={deleteProject}
+                formatMoney={formatMoney}
+                formatBudgetMonth={formatBudgetMonth}
+                projectStatus={projectStatus}
+                openEmojiPickerFor={openEmojiPickerFor}
+                setOpenEmojiPickerFor={setOpenEmojiPickerFor}
+                emojiOptions={emojiOptions}
+                taskDraft={taskDraft}
+                setTaskDraft={setTaskDraft}
+                taskDueDate={taskDueDate}
+                setTaskDueDate={setTaskDueDate}
+                taskPriority={taskPriority}
+                setTaskPriority={setTaskPriority}
+                taskAssignee={taskAssignee}
+                setTaskAssignee={setTaskAssignee}
+                editingTaskId={editingTaskId}
+                setEditingTaskId={setEditingTaskId}
+                taskEditDraft={taskEditDraft}
+                setTaskEditDraft={setTaskEditDraft}
+                toggleTask={toggleTask}
+                updateTask={updateTask}
+                saveTaskEdit={saveTaskEdit}
+                removeTask={removeTask}
+                addTask={addTask}
+                attachNoteToProject={attachNoteToProject}
+                unlinkNoteFromProject={unlinkNoteFromProject}
+                entryDraft={entryDraft}
+                setEntryDraft={setEntryDraft}
+                editingEntryId={editingEntryId}
+                setEditingEntryId={setEditingEntryId}
+                entryEditDraft={entryEditDraft}
+                setEntryEditDraft={setEntryEditDraft}
+                beginEntryEdit={beginEntryEdit}
+                saveEntryEdit={saveEntryEdit}
+                removeEntry={removeEntry}
+                addEntry={addEntry}
+                personDraft={personDraft}
+                setPersonDraft={setPersonDraft}
+                addPerson={addPerson}
+                editingMemberIndex={editingMemberIndex}
+                setEditingMemberIndex={setEditingMemberIndex}
+                memberEditDraft={memberEditDraft}
+                setMemberEditDraft={setMemberEditDraft}
+                saveMemberEdit={saveMemberEdit}
+                removeMember={removeMember}
+              />
+            </Suspense>
           )}
         </main>
       </section>

@@ -100,6 +100,52 @@ async function runTest(name, callback) {
 
 async function main() {
   await startServer()
+  await runTest('exports and restores a complete workspace backup', async () => {
+    await request('/api/notes', {
+      method: 'POST',
+      body: { title: 'Backup note', folder: 'Projects', content: 'Keep this content', color: 'blue', date: '2026-12-10' },
+    })
+    await request('/api/workspace', {
+      method: 'PUT',
+      body: {
+        workspaceName: 'Backed up workspace',
+        folderColors: { Projects: '#123456' },
+        events: [{ id: 'event-1', title: 'Planning', date: '2026-12-10', startTime: '09:00', endTime: '10:00', timeZone: 'Europe/Paris', recurrence: 'weekly', recurrenceUntil: '2026-12-31' }],
+        projects: [{ id: 'project-1', name: 'Project', description: '', status: 'planning', members: [], entries: [], tasks: [] }],
+      },
+    })
+
+    const exported = await request('/api/backup')
+    assert.equal(exported.status, 200)
+    assert.equal(exported.body.schemaVersion, 1)
+    assert.equal(exported.body.workspace.workspaceName, 'Backed up workspace')
+    assert.equal(exported.body.workspace.notes[0].content, 'Keep this content')
+    assert.equal(exported.body.workspace.notes[0].date, '2026-12-10')
+    assert.equal(exported.body.workspace.events[0].timeZone, 'Europe/Paris')
+    assert.equal(exported.body.workspace.events[0].recurrence, 'weekly')
+
+    await request('/api/workspace', {
+      method: 'PUT',
+      body: { workspaceName: 'Changed workspace', folderColors: {}, projects: [] },
+    })
+    await request('/api/notes', { method: 'DELETE' }).catch(() => {})
+
+    const restored = await request('/api/backup', { method: 'POST', body: exported.body })
+    assert.equal(restored.status, 200)
+    assert.equal(restored.body.workspaceName, 'Backed up workspace')
+    assert.equal(restored.body.notes[0].content, 'Keep this content')
+    assert.equal(restored.body.notes[0].date, '2026-12-10')
+    assert.equal(restored.body.events[0].recurrenceUntil, '2026-12-31')
+    assert.equal(restored.body.folderColors.Projects, '#123456')
+
+    await request(`/api/notes/${exported.body.workspace.notes[0].id}`, { method: 'DELETE' })
+    await request('/api/folders?path=Projects', { method: 'DELETE' })
+    await request('/api/workspace', {
+      method: 'PUT',
+      body: { workspaceName: 'My workspace', folderColors: {}, events: [], projects: [], settings: { locale: 'en', theme: 'light', currency: 'USD', openingBalance: 0, vatRate: 20 } },
+    })
+  })
+
   await runTest('starts with an isolated workspace registry and default settings', async () => {
     const spacesResponse = await request('/api/workspaces')
     assert.equal(spacesResponse.status, 200)
@@ -109,11 +155,56 @@ async function main() {
     assert.equal(workspaceResponse.status, 200)
     assert.equal(workspaceResponse.body.settings.locale, 'en')
     assert.deepEqual(workspaceResponse.body.notes, [])
+    assert.deepEqual(workspaceResponse.body.events, [])
 
     const atelierResponse = await request('/api/workspace?space=atelier')
     assert.equal(atelierResponse.status, 200)
     assert.deepEqual(atelierResponse.body.notes, [])
     assert.deepEqual(atelierResponse.body.projects, [])
+  })
+
+  await runTest('persists and validates calendar events', async () => {
+    const event = {
+      id: 'event-2',
+      title: 'Team check-in',
+      date: '2026-12-11',
+      startTime: '09:30',
+      endTime: '10:00',
+      timeZone: 'America/Toronto',
+      recurrence: 'monthly',
+      recurrenceUntil: '2027-12-11',
+    }
+    const save = await request('/api/workspace', { method: 'PUT', body: { events: [event] } })
+    assert.equal(save.status, 200)
+    assert.deepEqual((await request('/api/workspace')).body.events, [event])
+
+    const invalidTime = await request('/api/workspace', {
+      method: 'PUT',
+      body: { events: [{ ...event, endTime: '09:00' }] },
+    })
+    assert.equal(invalidTime.status, 400)
+
+    const invalidZone = await request('/api/workspace', {
+      method: 'PUT',
+      body: { events: [{ ...event, timeZone: 'Mars/Olympus' }] },
+    })
+    assert.equal(invalidZone.status, 400)
+
+    const invalidEnd = await request('/api/workspace', {
+      method: 'PUT',
+      body: { events: [{ ...event, recurrenceUntil: '2026-12-10' }] },
+    })
+    assert.equal(invalidEnd.status, 400)
+
+    const rangeEvent = { ...event, recurrence: 'none', endDate: '2026-12-13', recurrenceUntil: undefined }
+    const rangeSave = await request('/api/workspace', { method: 'PUT', body: { events: [rangeEvent] } })
+    assert.equal(rangeSave.status, 200)
+
+    const invalidRange = await request('/api/workspace', {
+      method: 'PUT',
+      body: { events: [{ ...rangeEvent, endDate: '2026-12-10' }] },
+    })
+    assert.equal(invalidRange.status, 400)
   })
 
   await runTest('persists and validates opening treasury and VAT rate', async () => {
@@ -151,6 +242,22 @@ async function main() {
     assert.equal(newWorkspace.body.settings.openingBalance, 0)
     assert.equal(newWorkspace.body.settings.vatRate, 5.5)
     await request(`/api/workspaces/${createSpaceResponse.body.id}`, { method: 'DELETE' })
+  })
+
+  await runTest('rejects stale workspace revisions', async () => {
+    const initial = await request('/api/workspace')
+    const firstUpdate = await request('/api/workspace', {
+      method: 'PUT',
+      body: { revision: initial.body.revision, workspaceName: 'Revision one' },
+    })
+    assert.equal(firstUpdate.status, 200)
+
+    const staleUpdate = await request('/api/workspace', {
+      method: 'PUT',
+      body: { revision: initial.body.revision, workspaceName: 'Stale revision' },
+    })
+    assert.equal(staleUpdate.status, 409)
+    assert.match(staleUpdate.body.error, /another tab/)
   })
 
   await runTest('can disable update checks without contacting GitHub', async () => {
@@ -240,12 +347,13 @@ async function main() {
   await runTest('creates, updates, and deletes Markdown notes through the API', async () => {
     const createResponse = await request('/api/notes', {
       method: 'POST',
-      body: { title: 'Release notes', folder: 'Planning', content: 'First draft' },
+      body: { title: 'Release notes', folder: 'Planning', content: 'First draft', date: '2026-12-14' },
     })
     assert.equal(createResponse.status, 201)
     assert.equal(createResponse.body.title, 'Release notes')
     assert.equal(createResponse.body.folder, 'Planning')
     assert.equal(createResponse.body.content, 'First draft')
+    assert.equal(createResponse.body.date, '2026-12-14')
 
     const updateResponse = await request(`/api/notes/${createResponse.body.id}`, {
       method: 'PUT',
@@ -255,8 +363,32 @@ async function main() {
     assert.equal(updateResponse.body.folder, 'Planning/Launch')
     assert.equal(updateResponse.body.filePath, 'Planning/Launch/Launch-notes.md')
     assert.equal(updateResponse.body.content, 'Ready to ship')
+    assert.equal(updateResponse.body.date, '2026-12-14')
     const storedNote = await readFile(path.join(dataDirectory, 'spaces', 'camping', 'notes', updateResponse.body.filePath), 'utf8')
+    assert.match(storedNote, /date: 2026-12-14/)
     assert.match(storedNote, /Ready to ship/)
+
+    const invalidDateResponse = await request(`/api/notes/${createResponse.body.id}`, {
+      method: 'PUT',
+      body: { date: '2026-02-30' },
+    })
+    assert.equal(invalidDateResponse.status, 400)
+
+    const clearDateResponse = await request(`/api/notes/${createResponse.body.id}`, {
+      method: 'PUT',
+      body: { date: '' },
+    })
+    assert.equal(clearDateResponse.status, 200)
+    assert.equal(clearDateResponse.body.date, undefined)
+
+    const historyResponse = await request(`/api/notes/${createResponse.body.id}/history`)
+    assert.equal(historyResponse.status, 200)
+    assert.ok(historyResponse.body.length >= 2)
+    const originalVersion = historyResponse.body.find((version) => version.content === 'First draft')
+    assert.ok(originalVersion)
+    const restoreResponse = await request(`/api/notes/${createResponse.body.id}/history/${encodeURIComponent(originalVersion.id)}`, { method: 'POST' })
+    assert.equal(restoreResponse.status, 200)
+    assert.equal(restoreResponse.body.content, 'First draft')
 
     const deleteResponse = await request(`/api/notes/${createResponse.body.id}`, { method: 'DELETE' })
     assert.equal(deleteResponse.status, 200)

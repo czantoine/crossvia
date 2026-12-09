@@ -2,7 +2,7 @@
 
 ## Develop the application
 
-Install Node.js 16 or newer and npm, then run:
+Install Node.js 20.19 or newer and npm 10 or newer, then run:
 
 ```sh
 npm ci
@@ -38,7 +38,7 @@ mkdocs build --strict
 
 ## GitHub Actions
 
-- **Tests and build** runs API tests, ESLint, and the production build on Node.js 16 and 20.
+- **Tests and build** runs API tests, ESLint, and the production build on Node.js 20 and 22.
 - **Documentation checks** runs Markdown linting and `mkdocs build --strict` for pull requests and pushes to `main`.
 - **Deploy documentation to GitHub Pages** builds MkDocs and publishes the generated `site/` directory when documentation changes on `main`.
 - **Publish Docker image** runs tests, lint, and build on pushes to `main` and version tags. Each push to `main` creates the next version tag, publishes the matching Docker image, and creates a GitHub Release. A manual version tag publishes that same version too.

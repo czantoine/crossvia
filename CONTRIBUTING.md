@@ -10,7 +10,7 @@ Thank you for taking the time to improve Crossvia. Please keep contributions foc
 
 ## Development setup
 
-1. Install Node.js 16 or newer. Node.js 20 LTS is recommended.
+1. Install Node.js 20.19 or newer and npm 10 or newer.
 2. Install dependencies with `npm ci`.
 3. Start the development server with `npm run dev`.
 

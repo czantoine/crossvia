@@ -12,7 +12,7 @@ Crossvia is a local Markdown notes and project workspace. The web interface is b
 
 ## Start locally
 
-Requirements: Node.js 16 or newer and npm. Node.js 20 LTS is recommended.
+Requirements: Node.js 20.19 or newer and npm 10 or newer.
 
 ```sh
 npm ci

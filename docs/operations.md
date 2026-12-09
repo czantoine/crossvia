@@ -15,7 +15,13 @@ data/
             └── <folder>/<note>.md
 ```
 
-The `spaces.json` registry lists workspaces. Notes are regular Markdown files with frontmatter for their ID, title, and color. The `data/` directory is ignored by Git and excluded from Docker builds. Back it up to preserve notes and settings; restoring it restores the local workspace.
+The `spaces.json` registry lists workspaces. Notes are regular Markdown files with frontmatter for their ID, title, and color. The `data/` directory is ignored by Git and excluded from Docker builds.
+
+## Backups
+
+Use the download and restore controls in the workspace switcher to export or restore the complete active workspace. A backup contains the workspace configuration, projects, folder colors, graph positions, Markdown notes, and their attachments. Restoring a valid backup replaces the active workspace; export a current backup before restoring another one.
+
+For server-level copies, the backup endpoints are `GET /api/backup?space=<space-id>` and `POST /api/backup?space=<space-id>`. `GET /api/health` reports server availability.
 
 ## Environment variables
 

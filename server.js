@@ -7,6 +7,8 @@ import { promises as fs } from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { isNewerVersionTag, latestVersionTag, parseVersionTag } from './scripts/next-version-tag.js'
+import { isValidIsoDate, validateCalendarEvents, validateProjects } from './server/validation.js'
+import { readJsonBody, sendJson } from './server/http.js'
 
 const root = path.dirname(fileURLToPath(import.meta.url))
 const dataDir = path.resolve(process.env.CROSSVIA_DATA_DIR || path.join(root, 'data'))
@@ -17,6 +19,7 @@ const spacesFile = path.join(dataDir, 'spaces.json')
 const distDir = path.join(root, 'dist')
 const development = process.argv.includes('--dev')
 const maxBodyBytes = 2 * 1024 * 1024
+const maxBackupBytes = 100 * 1024 * 1024
 const maxAttachmentBytes = 20 * 1024 * 1024
 const inlineImageTypes = {
   '.avif': 'image/avif',
@@ -38,6 +41,7 @@ const starterConfig = {
   settings: { locale: 'en', theme: 'light', currency: 'USD', openingBalance: 0, vatRate: 20 },
   folderColors: {},
   graphPositions: {},
+  events: [],
   projects: [],
 }
 
@@ -136,11 +140,6 @@ async function getUpdateStatus() {
   }
 }
 
-function sendJson(response, status, value) {
-  response.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' })
-  response.end(JSON.stringify(value))
-}
-
 function activePaths() {
   return workspaceStorage.getStore() ?? { notesDir: legacyNotesDir, configFile: legacyConfigFile, spaceId: 'camping' }
 }
@@ -167,35 +166,25 @@ function safeFolderPath(folder = '') {
   return target
 }
 
-async function readJsonBody(request) {
-  const chunks = []
-  let size = 0
-  for await (const chunk of request) {
-    size += chunk.length
-    if (size > maxBodyBytes) throw Object.assign(new Error('Request body is too large.'), { status: 413 })
-    chunks.push(chunk)
-  }
-  try {
-    return JSON.parse(Buffer.concat(chunks).toString('utf8'))
-  } catch {
-    throw Object.assign(new Error('Request body must be valid JSON.'), { status: 400 })
-  }
-}
-
 async function readConfig(filePath = activePaths().configFile) {
   try {
-    return JSON.parse(await fs.readFile(filePath, 'utf8'))
+    const config = JSON.parse(await fs.readFile(filePath, 'utf8'))
+    if (!Number.isInteger(config.revision) || config.revision < 0) config.revision = 0
+    return config
   } catch (error) {
     if (error.code !== 'ENOENT') throw error
-    await writeConfig(starterConfig, filePath)
-    return starterConfig
+    const initial = { ...starterConfig, revision: 0 }
+    const revision = await writeConfig(initial, filePath)
+    return { ...initial, revision }
   }
 }
 
 async function writeConfig(config, filePath = activePaths().configFile) {
+  const next = { ...config, revision: Number.isInteger(config.revision) ? config.revision + 1 : 1 }
   const temporary = `${filePath}.${randomUUID()}.tmp`
-  await fs.writeFile(temporary, `${JSON.stringify(config, null, 2)}\n`, 'utf8')
+  await fs.writeFile(temporary, `${JSON.stringify(next, null, 2)}\n`, 'utf8')
   await fs.rename(temporary, filePath)
+  return next.revision
 }
 
 async function pathExists(filePath) {
@@ -304,9 +293,6 @@ async function initializeSpaces() {
 
   if (!await pathExists(spacesFile)) {
     const legacyStats = await fs.lstat(legacyNotesDir).catch((error) => error.code === 'ENOENT' ? null : Promise.reject(error))
-    const legacyTree = legacyStats && !legacyStats.isSymbolicLink()
-      ? await listMarkdownFiles(legacyNotesDir)
-      : { notes: [] }
     if (legacyStats && !legacyStats.isSymbolicLink()) {
       if (await pathExists(campingNotes)) throw new Error('Cannot migrate notes: the Camping workspace already has a notes folder.')
       await fs.rename(legacyNotesDir, campingNotes)
@@ -402,12 +388,14 @@ function parseMarkdownFile(source, relativePath, modifiedAt) {
     filePath: relativePath.split(path.sep).join('/'),
     content: match ? match[2] : source,
     color: fields.color || 'mint',
+    date: isValidIsoDate(fields.date) ? fields.date : undefined,
     updated: new Date(modifiedAt).toLocaleDateString('en-US', { month: 'short', day: 'numeric' }),
   }
 }
 
 function serializeMarkdown(note) {
-  return `---\nid: ${note.id}\ntitle: ${JSON.stringify(note.title)}\ncolor: ${note.color || 'mint'}\n---\n\n${note.content || ''}`
+  const dateField = isValidIsoDate(note.date) ? `date: ${note.date}\n` : ''
+  return `---\nid: ${note.id}\ntitle: ${JSON.stringify(note.title)}\ncolor: ${note.color || 'mint'}\n${dateField}---\n\n${note.content || ''}`
 }
 
 async function listMarkdownFiles(directory = activePaths().notesDir, relativeDirectory = '') {
@@ -419,6 +407,7 @@ async function listMarkdownFiles(directory = activePaths().notesDir, relativeDir
     const absolute = path.join(directory, item.name)
     const relative = path.join(relativeDirectory, item.name)
     if (item.isDirectory()) {
+      if (item.name === '.history') continue
       const folderName = relative.split(path.sep).join('/')
       folders.add(folderName)
       const nested = await listMarkdownFiles(absolute, relative)
@@ -436,11 +425,13 @@ async function listMarkdownFiles(directory = activePaths().notesDir, relativeDir
 async function getWorkspace() {
   const [config, tree] = await Promise.all([readConfig(), listMarkdownFiles()])
   return {
+    revision: Number.isInteger(config.revision) ? config.revision : 0,
     workspaceName: config.workspaceName || starterConfig.workspaceName,
     workspaceIcon: typeof config.workspaceIcon === 'string' ? config.workspaceIcon : '',
     settings: { ...starterConfig.settings, ...(config.settings || {}) },
     folderColors: config.folderColors && typeof config.folderColors === 'object' ? config.folderColors : {},
     graphPositions: config.graphPositions && typeof config.graphPositions === 'object' ? config.graphPositions : {},
+    events: validateCalendarEvents(Array.isArray(config.events) ? config.events : []),
     projects: Array.isArray(config.projects) ? config.projects : [],
     notes: tree.notes.sort((left, right) => left.folder.localeCompare(right.folder) || left.title.localeCompare(right.title)),
     folders: tree.folders.sort((left, right) => left.localeCompare(right)),
@@ -450,6 +441,138 @@ async function getWorkspace() {
 async function findNoteById(id) {
   const workspace = await getWorkspace()
   return workspace.notes.find((note) => note.id === id)
+}
+
+async function exportBackup() {
+  const workspace = await getWorkspace()
+  const attachments = []
+  const root = path.join(activePaths().notesDir, '.attachments')
+
+  async function collect(directory) {
+    let items
+    try {
+      items = await fs.readdir(directory, { withFileTypes: true })
+    } catch (error) {
+      if (error.code === 'ENOENT') return
+      throw error
+    }
+    for (const item of items) {
+      const absolute = path.join(directory, item.name)
+      if (item.isDirectory()) {
+        await collect(absolute)
+      } else if (item.isFile()) {
+        if (attachments.length >= 2000) throw Object.assign(new Error('Workspace has too many attachments.'), { status: 413 })
+        const relative = path.relative(root, absolute).split(path.sep)
+        if (relative.length !== 2) continue
+        const [noteKey, name] = relative
+        if (!/^[0-9a-f]{64}$/i.test(noteKey) || !/^[0-9a-f-]{36}(?:\.[a-z0-9]{1,16})?$/i.test(name)) continue
+        const content = await fs.readFile(absolute)
+        attachments.push({ noteKey, name, content: content.toString('base64') })
+      }
+    }
+  }
+
+  await collect(root)
+  return {
+    schemaVersion: 1,
+    exportedAt: new Date().toISOString(),
+    workspace,
+    attachments,
+  }
+}
+
+async function restoreBackup(data) {
+  if (!data || data.schemaVersion !== 1 || !data.workspace || !Array.isArray(data.workspace.notes) || !Array.isArray(data.attachments)) {
+    throw Object.assign(new Error('Invalid Crossvia backup.'), { status: 400 })
+  }
+
+  const workspace = data.workspace
+  const events = validateCalendarEvents(workspace.events ?? [])
+  const notes = workspace.notes
+  if (notes.length > 100000) throw Object.assign(new Error('Backup contains too many notes.'), { status: 413 })
+
+  const seenIds = new Set()
+  const seenPaths = new Set()
+  for (const note of notes) {
+    if (!note || typeof note.id !== 'string' || !/^[-a-zA-Z0-9]{1,128}$/.test(note.id)
+      || typeof note.title !== 'string' || typeof note.content !== 'string'
+      || typeof note.folder !== 'string' || typeof note.filePath !== 'string') {
+      throw Object.assign(new Error('Backup contains an invalid note.'), { status: 400 })
+    }
+    if (note.title.length > 180 || note.content.length > maxBodyBytes || seenIds.has(note.id)) {
+      throw Object.assign(new Error('Backup contains an invalid note.'), { status: 400 })
+    }
+    if (note.date !== undefined && note.date !== '' && !isValidIsoDate(note.date)) {
+      throw Object.assign(new Error('Backup contains an invalid note date.'), { status: 400 })
+    }
+    if (note.filePath.includes('\\') || path.isAbsolute(note.filePath) || note.filePath.split('/').some((segment) => !segment || segment === '.' || segment === '..')) {
+      throw Object.assign(new Error('Backup contains an unsafe note path.'), { status: 400 })
+    }
+    if (!note.filePath.toLowerCase().endsWith('.md') || seenPaths.has(note.filePath)) {
+      throw Object.assign(new Error('Backup contains an invalid note path.'), { status: 400 })
+    }
+    folderSegments(note.folder)
+    seenIds.add(note.id)
+    seenPaths.add(note.filePath)
+  }
+
+  const { notesDir, configFile } = activePaths()
+  await fs.rm(notesDir, { recursive: true, force: true })
+  await fs.mkdir(notesDir, { recursive: true })
+
+  const config = await readConfig(configFile)
+  config.workspaceName = typeof workspace.workspaceName === 'string' ? workspace.workspaceName.trim().slice(0, 100) || starterConfig.workspaceName : starterConfig.workspaceName
+  config.workspaceIcon = typeof workspace.workspaceIcon === 'string' ? workspace.workspaceIcon.slice(0, 16) : ''
+  config.settings = { ...starterConfig.settings, ...(workspace.settings && typeof workspace.settings === 'object' ? workspace.settings : {}) }
+  config.folderColors = workspace.folderColors && typeof workspace.folderColors === 'object' ? workspace.folderColors : {}
+  config.graphPositions = workspace.graphPositions && typeof workspace.graphPositions === 'object' ? workspace.graphPositions : {}
+  config.events = events
+  config.projects = Array.isArray(workspace.projects) ? workspace.projects : []
+
+  for (const note of notes) {
+    const target = path.resolve(notesDir, ...note.filePath.split('/'))
+    if (target !== notesDir && !target.startsWith(`${notesDir}${path.sep}`)) {
+      throw Object.assign(new Error('Backup contains an unsafe note path.'), { status: 400 })
+    }
+    await fs.mkdir(path.dirname(target), { recursive: true })
+    await writeMarkdownFile(target, serializeMarkdown({
+      id: note.id,
+      title: note.title,
+      color: typeof note.color === 'string' ? note.color : 'mint',
+      date: note.date,
+      content: note.content,
+    }))
+  }
+
+  for (const attachment of data.attachments) {
+    if (!attachment || typeof attachment.noteKey !== 'string' || typeof attachment.name !== 'string' || typeof attachment.content !== 'string') {
+      throw Object.assign(new Error('Backup contains an invalid attachment.'), { status: 400 })
+    }
+    if (!/^[-a-zA-Z0-9]{1,128}$/.test(attachment.noteKey) && !/^[-a-zA-Z0-9]{1,128}$/.test(attachment.noteKey)) {
+      throw Object.assign(new Error('Backup contains an invalid attachment.'), { status: 400 })
+    }
+  }
+
+  await writeConfig(config, configFile)
+  for (const attachment of data.attachments) {
+    const note = notes.find((item) => createHash('sha256').update(item.id).digest('hex') === attachment.noteKey)
+    if (!note) continue
+    if (!/^[0-9a-f-]{36}(?:\.[a-z0-9]{1,16})?$/i.test(attachment.name)) {
+      throw Object.assign(new Error('Backup contains an invalid attachment name.'), { status: 400 })
+    }
+    let content
+    try {
+      content = Buffer.from(attachment.content, 'base64')
+    } catch {
+      throw Object.assign(new Error('Backup contains an invalid attachment.'), { status: 400 })
+    }
+    if (content.length > maxAttachmentBytes) throw Object.assign(new Error('Backup attachment is too large.'), { status: 413 })
+    const directory = attachmentDirectory(note.id)
+    await fs.mkdir(directory, { recursive: true })
+    await fs.writeFile(path.join(directory, attachment.name), content, { flag: 'wx' })
+  }
+
+  return getWorkspace()
 }
 
 async function createNoteFile(data) {
@@ -471,10 +594,77 @@ async function createNoteFile(data) {
       break
     }
   }
-  const note = { id, title, folder, color: data.color || 'mint', content: String(data.content || '') }
+  const note = {
+    id,
+    title,
+    folder,
+    color: data.color || 'mint',
+    date: data.date ? String(data.date) : undefined,
+    content: String(data.content || ''),
+  }
+  if (note.date && !isValidIsoDate(note.date)) {
+    throw Object.assign(new Error('Date must use the YYYY-MM-DD format.'), { status: 400 })
+  }
   await writeMarkdownFile(filePath, serializeMarkdown(note))
   const relativePath = path.relative(notesDir, filePath)
   return parseMarkdownFile(serializeMarkdown(note), relativePath, Date.now())
+}
+
+async function noteHistoryDirectory(noteId) {
+  const { notesDir } = activePaths()
+  const safeId = createHash('sha256').update(noteId).digest('hex')
+  return path.join(notesDir, '.history', safeId)
+}
+
+async function archiveNoteVersion(note) {
+  const directory = await noteHistoryDirectory(note.id)
+  await fs.mkdir(directory, { recursive: true })
+  const absolute = path.resolve(activePaths().notesDir, note.filePath)
+  const source = await fs.readFile(absolute, 'utf8')
+  const version = `${new Date().toISOString().replace(/[:.]/g, '-')}-${randomUUID()}`
+  await fs.writeFile(path.join(directory, `${version}.json`), JSON.stringify({
+    id: version,
+    createdAt: new Date().toISOString(),
+    source,
+  }), 'utf8')
+
+  const items = (await fs.readdir(directory)).filter((name) => name.endsWith('.json')).sort()
+  if (items.length > 30) {
+    await Promise.all(items.slice(0, items.length - 30).map((name) => fs.unlink(path.join(directory, name))))
+  }
+  return version
+}
+
+async function listNoteHistory(noteId) {
+  const note = await findNoteById(noteId)
+  if (!note) throw Object.assign(new Error('Note not found.'), { status: 404 })
+  const directory = await noteHistoryDirectory(noteId)
+  let items = []
+  try {
+    items = await fs.readdir(directory)
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error
+  }
+  const versions = await Promise.all(items.filter((name) => name.endsWith('.json')).map(async (name) => {
+    const snapshot = JSON.parse(await fs.readFile(path.join(directory, name), 'utf8'))
+    const parsed = parseMarkdownFile(snapshot.source, note.filePath, Date.now())
+    return { id: snapshot.id, createdAt: snapshot.createdAt, title: parsed.title, content: parsed.content }
+  }))
+  return versions.sort((left, right) => right.createdAt.localeCompare(left.createdAt))
+}
+
+async function restoreNoteHistory(noteId, versionId) {
+  const note = await findNoteById(noteId)
+  if (!note) throw Object.assign(new Error('Note not found.'), { status: 404 })
+  if (!/^[-0-9A-Za-z:.]{1,200}$/.test(versionId)) throw Object.assign(new Error('Invalid history version.'), { status: 400 })
+  const directory = await noteHistoryDirectory(noteId)
+  const file = path.join(directory, `${versionId}.json`)
+  const snapshot = JSON.parse(await fs.readFile(file, 'utf8').catch((error) => {
+    if (error.code === 'ENOENT') throw Object.assign(new Error('History version not found.'), { status: 404 })
+    throw error
+  }))
+  const parsed = parseMarkdownFile(snapshot.source, note.filePath, Date.now())
+  return updateNoteFile(noteId, { title: parsed.title, folder: parsed.folder, content: parsed.content, color: parsed.color, date: parsed.date })
 }
 
 async function updateNoteFile(id, data) {
@@ -500,8 +690,13 @@ async function updateNoteFile(id, data) {
     id,
     title,
     color: data.color ?? existing.color,
+    date: data.date === undefined ? existing.date : String(data.date),
     content: String(data.content ?? existing.content),
   }
+  if (note.date && !isValidIsoDate(note.date)) {
+    throw Object.assign(new Error('Date must use the YYYY-MM-DD format.'), { status: 400 })
+  }
+  await archiveNoteVersion(existing)
   await writeMarkdownFile(targetPath, serializeMarkdown(note))
   if (targetPath !== currentPath) await fs.unlink(currentPath)
   const relativePath = path.relative(notesDir, targetPath)
@@ -605,6 +800,15 @@ async function deleteWorkspaceSpace(id) {
 
 async function handleApi(request, response, url) {
   const { pathname } = url
+  if (request.method === 'GET' && pathname === '/api/backup') {
+    return response.writeHead(200, {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Content-Disposition': `attachment; filename="crossvia-backup-${new Date().toISOString().slice(0, 10)}.json"`,
+    }).end(JSON.stringify(await exportBackup()))
+  }
+  if (request.method === 'POST' && pathname === '/api/backup') {
+    return sendJson(response, 200, await restoreBackup(await readJsonBody(request, maxBackupBytes)))
+  }
   if (request.method === 'GET' && pathname === '/api/workspaces') {
     return sendJson(response, 200, await listWorkspaces())
   }
@@ -624,13 +828,31 @@ async function handleApi(request, response, url) {
   if (request.method === 'POST' && noteAttachmentRoute) {
     return sendJson(response, 201, await saveNoteAttachment(request, decodeURIComponent(noteAttachmentRoute[1]), url))
   }
+  const noteHistoryRoute = pathname.match(/^\/api\/notes\/([^/]+)\/history(?:\/([^/]+))?$/)
+  if (noteHistoryRoute) {
+    const noteId = decodeURIComponent(noteHistoryRoute[1])
+    const versionId = noteHistoryRoute[2] ? decodeURIComponent(noteHistoryRoute[2]) : undefined
+    if (request.method === 'GET' && !versionId) {
+      return sendJson(response, 200, await listNoteHistory(noteId))
+    }
+    if (request.method === 'POST' && versionId) {
+      return sendJson(response, 200, await restoreNoteHistory(noteId, versionId))
+    }
+  }
   if (request.method === 'GET' && pathname === '/api/workspace') {
     return sendJson(response, 200, await getWorkspace())
   }
   if (request.method === 'PUT' && pathname === '/api/workspace') {
     const body = await readJsonBody(request)
     const config = await readConfig()
-    if (Array.isArray(body.projects)) config.projects = body.projects
+    const ifMatch = request.headers['if-match']
+    const headerRevision = typeof ifMatch === 'string' ? Number(ifMatch.replace(/^W\/"|"$/g, '')) : undefined
+    const requestedRevision = Number.isInteger(body.revision) ? body.revision : headerRevision
+    if (requestedRevision !== undefined && requestedRevision !== config.revision) {
+      throw Object.assign(new Error('Workspace changed in another tab. Reload the latest workspace and retry.'), { status: 409 })
+    }
+    if (body.events !== undefined) config.events = validateCalendarEvents(body.events)
+    if (Array.isArray(body.projects)) config.projects = validateProjects(body.projects)
     if (body.folderColors && typeof body.folderColors === 'object') {
       const entries = Object.entries(body.folderColors)
       if (entries.length > 500 || entries.some(([folder, color]) => folder.length > 240 || typeof color !== 'string' || !/^#[0-9a-f]{6}$/i.test(color))) {
@@ -670,8 +892,8 @@ async function handleApi(request, response, url) {
       if (body.workspaceIcon.length > 16) throw Object.assign(new Error('Workspace icon is too long.'), { status: 400 })
       config.workspaceIcon = body.workspaceIcon
     }
-    await writeConfig(config)
-    return sendJson(response, 200, { ok: true })
+    const revision = await writeConfig(config)
+    return sendJson(response, 200, { ok: true, revision })
   }
   if (request.method === 'POST' && pathname === '/api/notes') {
     const note = await createNoteFile(await readJsonBody(request))
@@ -681,6 +903,11 @@ async function handleApi(request, response, url) {
   if (noteRoute) {
     const id = decodeURIComponent(noteRoute[1])
     const exporting = Boolean(noteRoute[2])
+    if (request.method === 'GET' && !exporting) {
+      const note = await findNoteById(id)
+      if (!note) throw Object.assign(new Error('Note not found.'), { status: 404 })
+      return sendJson(response, 200, note)
+    }
     if (request.method === 'GET' && exporting) {
       const note = await findNoteById(id)
       if (!note) throw Object.assign(new Error('Note not found.'), { status: 404 })
@@ -790,6 +1017,9 @@ const httpServer = createServer(async (request, response) => {
   try {
     const url = new URL(request.url, 'http://localhost')
     if (url.pathname.startsWith('/api/')) {
+      if (request.method === 'GET' && url.pathname === '/api/health') {
+        return sendJson(response, 200, { status: 'ok', version: currentVersion })
+      }
       if (request.method === 'GET' && url.pathname === '/api/version') {
         return sendJson(response, 200, { currentVersion })
       }

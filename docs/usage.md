@@ -11,6 +11,12 @@ Crossvia stores notes as Markdown files in separate workspaces. Notes save as yo
 - Import a `.md` file from the sidebar. Export the selected note with the download button above the editor. Markdown headings, lists, links, tables, and task lists can be written in the editor.
 - Select a note color, or let its folder color apply. Rename or delete notes and folders from their sidebar controls. Only empty folders can be deleted.
 
+## Calendar and events
+
+Open **Calendar** to see dated notes and events by month. Set a note's **Date** in the editor to place it on the calendar, or choose **New note for this day** in the agenda.
+
+Choose **New event** to add a title, date, start and end time, and IANA time zone. The selected time zone defines the event's local clock time. Events can repeat daily, weekly, monthly, or yearly; optionally set a final date. Edit or delete an event from its agenda entry. Events are saved with the workspace and included in workspace backups.
+
 ## Link notes
 
 Type `[[` in the Markdown editor to open note suggestions. Continue typing to filter; choose a suggestion with the mouse or use the arrow keys and press **Enter**. You can also write links directly:
