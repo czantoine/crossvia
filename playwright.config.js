@@ -22,7 +22,7 @@ export default defineConfig({
     env: {
       PORT: '5215',
       HOST: '127.0.0.1',
-      CROSSVIA_DATA_DIR: '/tmp/crossvia-e2e',
+      CROSSVIA_DATA_DIR: process.env.CROSSVIA_DATA_DIR || '/tmp/crossvia-e2e',
       CROSSVIA_UPDATE_CHECK: 'false',
     },
   },
