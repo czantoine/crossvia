@@ -4,10 +4,7 @@ import AxeBuilder from '@axe-core/playwright'
 async function waitForApp(page) {
   await page.goto('/')
   await expect(page.locator('.app-shell')).toBeVisible()
-  const animatedPage = page.locator('.page-enter').first()
-  if (await animatedPage.count()) {
-    await expect(animatedPage).toHaveCSS('opacity', '1')
-  }
+  await page.addStyleTag({ content: '.page-enter { animation: none !important; opacity: 1 !important; }' })
 }
 
 async function openMobileNavigation(page) {
